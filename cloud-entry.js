@@ -39,8 +39,54 @@ el('cloudLogout').hidden=!cloudAccount;
 el('cloudLogout').disabled=initializing||busy;
 el('cloudSettings').disabled=initializing||busy||!cloudAccount||needsReauth;
 }
-async function token(){if(!cloudAccount)throw Error('Спершу увійдіть через Microsoft.');try{const result=await client.acquireTokenSilent({account:cloudAccount,scopes});authReady=true;needsReauth=false;controls();return result.accessToken;}catch(e){authReady=false;if(e instanceof InteractionRequiredAuthError){needsReauth=true;status('Сесія Microsoft потребує повторного входу. Локальні дані залишилися у браузері.',true);}controls();throw e;}}
-async function graph(path,options={}){const accessToken=await token();const response=await fetch('https://graph.microsoft.com/v1.0'+path,{...options,headers:{Authorization:'Bearer '+accessToken,...options.headers},cache:'no-store'});if(!response.ok){if(response.status===401){authReady=false;needsReauth=true;controls();}const text=response.status===401?'Microsoft просить повторний вхід. Зміни збережені автоматично.':response.status===412?'Версія OneDrive оновилась; звіряємо зміни повторно.':response.status===404?'Файл або папку не знайдено в OneDrive.':response.status===403?'Microsoft не дозволив доступ до OneDrive.':'Помилка OneDrive ('+response.status+').';const error=Error(text);error.status=response.status;throw error;}return response;}
+const cloudTimeoutMs=30000;
+let tokenRequest=null;
+function cloudDeadline(operation,message,onTimeout=()=>{}){
+  let timer;
+  const timeout=new Promise((_,reject)=>{
+    timer=setTimeout(()=>{
+      const error=Error(message);error.cloudTimeout=true;
+      reject(error);onTimeout();
+    },cloudTimeoutMs);
+  });
+  return Promise.race([Promise.resolve().then(operation),timeout]).finally(()=>clearTimeout(timer));
+}
+// Include response-body reads in the deadline: headers alone do not finish a download.
+async function cloudJsonResponse(url,options={}){
+  const controller=new AbortController();
+  return cloudDeadline(async()=>{
+    const response=await fetch(url,{...options,signal:controller.signal});
+    const body=response.ok&&response.status!==204?await response.json():null;
+    return {ok:response.ok,status:response.status,json:async()=>body};
+  },'OneDrive не відповів протягом 30 секунд. Перевірте з’єднання й натисніть «Оновити».',()=>controller.abort());
+}
+async function token(){
+  if(!cloudAccount)throw Error('Спершу увійдіть через Microsoft.');
+  const account=cloudAccount;
+  if(tokenRequest?.account===account)return tokenRequest.promise;
+  const request={account};
+  request.promise=(async()=>{
+    try{
+      const result=await cloudDeadline(()=>client.acquireTokenSilent({account,scopes}),
+        'Microsoft не підтвердив доступ протягом 30 секунд. Повторно увійдіть через Microsoft.');
+      if(cloudAccount!==account)throw Error('Акаунт Microsoft змінився. Повторіть синхронізацію.');
+      authReady=true;needsReauth=false;controls();return result.accessToken;
+    }catch(error){
+      if(cloudAccount===account){
+        authReady=false;
+        if(error instanceof InteractionRequiredAuthError||error.cloudTimeout){
+          needsReauth=true;
+          status(error.cloudTimeout?error.message:'Сесія Microsoft потребує повторного входу. Локальні дані залишилися у браузері.',true);
+        }
+        controls();
+      }
+      throw error;
+    }finally{if(tokenRequest===request)tokenRequest=null;}
+  })();
+  tokenRequest=request;
+  return request.promise;
+}
+async function graph(path,options={}){const accessToken=await token();const response=await cloudJsonResponse('https://graph.microsoft.com/v1.0'+path,{...options,headers:{Authorization:'Bearer '+accessToken,...options.headers},cache:'no-store'});if(!response.ok){if(response.status===401){authReady=false;needsReauth=true;controls();}const text=response.status===401?'Microsoft просить повторний вхід. Зміни збережені автоматично.':response.status===412?'Версія OneDrive оновилась; звіряємо зміни повторно.':response.status===404?'Файл або папку не знайдено в OneDrive.':response.status===403?'Microsoft не дозволив доступ до OneDrive.':'Помилка OneDrive ('+response.status+').';const error=Error(text);error.status=response.status;throw error;}return response;}
 
 function accountKey(){return 'steuerraum-cloud-'+cloudAccount.homeAccountId;}
 function pathParts(path){const parts=path.trim().replace(/^\/+|\/+$/g,'').split('/');if(!parts.length||parts.some(p=>!p||p==='.'||p==='..'||/[\u0000-\u001f]/.test(p)))throw Error('Вкажіть шлях усередині OneDrive через /, без повного URL.');return parts;}
@@ -50,7 +96,7 @@ function baseData(){try{return baseline===null?null:JSON.parse(baseline);}catch{
 function journalKey(){return accountKey()+'-journal-'+encodeURIComponent(configuredPath);}
 function remember(){if(!cloudAccount||!configuredPath)return;if(dirty)localStorage.setItem(accountKey()+'-dirty','1');localStorage.setItem(journalKey(),JSON.stringify({version:2,path:configuredPath,base:baseData(),local:data,pending:dirty,fileId:cloudFile,etag,updatedAt:new Date().toISOString()}));if(!dirty)localStorage.removeItem(accountKey()+'-dirty');}
 function recoverJournal(){const raw=localStorage.getItem(journalKey());if(raw){const journal=JSON.parse(raw);if(journal.path!==configuredPath)throw Error('Не вдалося визначити папку локальних змін.');if(journal.pending){const local=validate(journal.local);if(!originalPersist(local,{fromCloud:true}))throw Error('Не вдалося відновити локальні зміни.');baseline=journal.base?JSON.stringify(validate(journal.base)):null;dirty=true;recoveryPending=true;return;}}if(localStorage.getItem(accountKey()+'-dirty')){dirty=true;recoveryPending=true;}}
-async function readRemote(){const item=await(await graph(filePath())).json();if(!item.id||!item.eTag||!item['@microsoft.graph.downloadUrl'])throw Error('Не вдалося отримати версію реєстру OneDrive.');if(item.size>20*1024*1024)throw Error('Реєстр завеликий.');const url=new URL(item['@microsoft.graph.downloadUrl']);if(url.protocol!=='https:')throw Error('Некоректна адреса завантаження.');const response=await fetch(url.href,{cache:'no-store',credentials:'omit'});if(!response.ok)throw Error('Не вдалося завантажити реєстр. Повторимо автоматично.');return {item,remote:validate(await response.json())};}
+async function readRemote(){const item=await(await graph(filePath())).json();if(!item.id||!item.eTag||!item['@microsoft.graph.downloadUrl'])throw Error('Не вдалося отримати версію реєстру OneDrive.');if(item.size>20*1024*1024)throw Error('Реєстр завеликий.');const url=new URL(item['@microsoft.graph.downloadUrl']);if(url.protocol!=='https:')throw Error('Некоректна адреса завантаження.');const response=await cloudJsonResponse(url.href,{cache:'no-store',credentials:'omit'});if(!response.ok)throw Error('Не вдалося завантажити реєстр. Повторимо автоматично.');return {item,remote:validate(await response.json())};}
 async function backupRecovery(local,remote,base){const key=stable({local,remote,base});if(key===lastRecovery)return;const folderPath='/me/drive/root:/'+pathParts(configuredPath).map(encodeURIComponent).join('/');if(!recoveryFolder){try{recoveryFolder=(await(await graph(folderPath+'/_recovery')).json()).id;}catch(error){if(error.status!==404)throw error;try{recoveryFolder=(await(await graph(folderPath+':/children',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'_recovery',folder:{},'@microsoft.graph.conflictBehavior':'fail'})})).json()).id;}catch(createError){if(createError.status!==409)throw createError;recoveryFolder=(await(await graph(folderPath+'/_recovery')).json()).id;}}}
 if(!recoveryFolder)throw Error('Не вдалося створити страховочну копію в OneDrive. Локальні дані збережені.');
 const name='recovery-'+new Date().toISOString().replace(/[:.]/g,'-')+'-'+crypto.randomUUID()+'.json';const saved=await(await graph('/me/drive/items/'+encodeURIComponent(recoveryFolder)+':/'+name+':/content',{method:'PUT',headers:{'Content-Type':'application/json','If-None-Match':'*'},body:JSON.stringify({version:1,createdAt:new Date().toISOString(),base,local,remote})})).json();if(!saved.id)throw Error('OneDrive не підтвердив страховочну копію.');lastRecovery=key;}
@@ -71,7 +117,7 @@ if(!dirty){recoveryPending=false;retryCount=0;status('✓ Синхронізов
 const payload=JSON.stringify(data);activity='save';controls();
 try{const saved=await(await graph('/me/drive/items/'+encodeURIComponent(cloudFile)+'/content',{method:'PUT',headers:{'Content-Type':'application/json','If-Match':etag},body:payload})).json();if(!saved.eTag)throw Error('OneDrive не підтвердив збереження. Перевіримо автоматично.');etag=saved.eTag;baseline=payload;dirty=stable(data)!==stable(JSON.parse(payload));remember();recoveryPending=false;retryCount=0;lastCloudEvent={kind:'save',at:new Date()};status(dirty?'Нові зміни очікують синхронізації.':'✓ Усі зміни збережено в OneDrive.');void refreshInboxAudit();queueMissingExpenseRefresh();queueExpenseReceiptSync();return;}catch(error){if(error.status===412){recoveryPending=true;continue;}throw error;}
 }throw Error('Реєстр зараз змінюється в іншому місці. Повторимо синхронізацію автоматично.');
-}catch(error){retry=!needsReauth&&error.status!==403&&error.status!==404;status((error.message||'З’єднання перервано.')+' Ваші зміни збережені автоматично у браузері.',true);}
+}catch(error){if(error.cloudTimeout)recoveryPending=true;retry=!needsReauth&&error.status!==403&&error.status!==404;status((error.message||'З’єднання перервано.')+' Ваші зміни збережені автоматично у браузері.',true);}
 finally{busy=false;activity='';controls();if(resyncRequested&&!conflict){resyncRequested=false;queueSave(300);}else if(((dirty&&!syncError)||retry)&&!conflict&&!needsReauth)queueSave(Math.min(30000,5000*2**retryCount++));}}
 async function loadCloud(){return syncCloud();}
 async function saveCloud(){return syncCloud();}
@@ -271,7 +317,7 @@ window.loadSteuerraumInvoiceAttachments=async function(){
 if(!cloudAccount||!configuredPath||needsReauth)throw Error('Спочатку підключи OneDrive');
 try{const item=await(await graph('/me/drive/root:/'+pathParts(configuredPath).map(encodeURIComponent).join('/')+'/invoice-attachments.json')).json();if(item.size>1024*1024)throw Error('Пакет прив’язок завеликий');
 const url=new URL(item['@microsoft.graph.downloadUrl']);if(url.protocol!=='https:')throw Error('Некоректна адреса пакета');
-const response=await fetch(url.href,{cache:'no-store',credentials:'omit'});if(!response.ok)throw Error('Не вдалося прочитати прив’язки');
+const response=await cloudJsonResponse(url.href,{cache:'no-store',credentials:'omit'});if(!response.ok)throw Error('Не вдалося прочитати прив’язки');
 const batch=await response.json();SteuerraumFeatures.invoiceAttachmentPlan(data,batch);return batch;
 }catch(error){if(error.status===404)return {version:1,id:'empty',items:[]};throw error;}
 };
@@ -473,7 +519,7 @@ async function syncExpenseReceiptQueue(manual=false){
     if(completedExpenseReceiptVersion===queueVersion&&!manual)return;
     const url=new URL(queueFile['@microsoft.graph.downloadUrl']);
     if(url.protocol!=='https:'||!queueFile.eTag||queueFile.size>1024*1024)throw Error('Некоректна черга рахунків');
-    const response=await fetch(url.href,{cache:'no-store',credentials:'omit'});
+    const response=await cloudJsonResponse(url.href,{cache:'no-store',credentials:'omit'});
     if(!response.ok)throw Error('Черга рахунків недоступна');
     const queue=validExpenseReceiptQueue(await response.json());
     if(!queue.groups.length&&!queue.review?.length)return {attached:0,review:0};

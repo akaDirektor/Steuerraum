@@ -8,7 +8,7 @@ function setup(fetchImpl){
  const nodes=new Map(),storage=new Map(),timers=[];
  const node=id=>{if(!nodes.has(id))nodes.set(id,{textContent:'',innerHTML:'',className:'',disabled:false,hidden:false,open:false,showModal(){this.open=true;},close(){this.open=false;}});return nodes.get(id);};
  let uid=0;const events={};const ctx=vm.createContext({
- console,URL,JSON,Date,Error,encodeURIComponent,crypto:{randomUUID:()=>String(++uid)},setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout(){},
+ console,URL,JSON,Date,Error,AbortController,encodeURIComponent,crypto:{randomUUID:()=>String(++uid)},setTimeout:(fn,ms)=>{const id=++uid;timers.push({id,fn,ms});return id;},clearTimeout(id){const i=timers.findIndex(t=>t.id===id);if(i>=0)timers.splice(i,1);},
  PublicClientApplication:class{async acquireTokenSilent(){return{accessToken:'TEST'};}async initialize(){}async handleRedirectPromise(){return null;}getActiveAccount(){return {homeAccountId:'test',username:'test@example.org'};}setActiveAccount(){}getAllAccounts(){return[];}},
  InteractionRequiredAuthError:class extends Error{},
  location:{origin:'https://example.org',pathname:'/Steuerraum/'},document:{getElementById:node,querySelectorAll:()=>[]},
@@ -43,8 +43,78 @@ function server(remote){
  };return state;
 }
 function pending(ctx,local,base=null){ctx.local=clone(local);ctx.base=base===null?null:clone(base);vm.runInContext("data=local;baseline=base?JSON.stringify(base):null;dirty=true;cloudFile='file';etag='v1';",ctx);}
+const flush=()=>new Promise(setImmediate);
+function expireCloudRequest(timers){const timer=timers.find(t=>t.ms===30000);assert.ok(timer,'a bounded request must be pending');timer.fn();}
+
+test('stalled Graph fetch aborts, releases refresh and ignores a late response after retry',async()=>{
+ const remote=reg([row('cloud')]),s=server(remote);let release,signal;
+ const {ctx,node,timers}=setup(async(url,options)=>{
+  if(!release){signal=options.signal;return new Promise(resolve=>{release=resolve;});}
+  return s.fetch(url,options);
+ });
+ ctx.data=reg([row('local')]);const first=ctx.loadCloud();await flush();
+ assert.equal(node('cloudLoad').disabled,true);expireCloudRequest(timers);await first;
+ assert.equal(signal.aborted,true);assert.equal(node('cloudLoad').disabled,false);
+ assert.equal(vm.runInContext('busy',ctx),false);assert.equal(vm.runInContext('activity',ctx),'');
+ assert.match(node('cloudAlert').textContent,/30 секунд/);assert.equal(ctx.data.records[0].id,'local');
+ assert.ok(timers.some(t=>t.ms===5000));await ctx.loadCloud();
+ assert.equal(ctx.data.records[0].id,'cloud');
+ release({ok:true,json:async()=>({id:'stale',eTag:'old',size:1,'@microsoft.graph.downloadUrl':'https://download.example/stale'})});
+ await flush();assert.equal(ctx.data.records[0].id,'cloud');assert.equal(vm.runInContext('cloudFile',ctx),'file');
+});
+
+test('stalled download body is aborted without replacing local data or claiming sync',async()=>{
+ const s=server(reg([row('remote')]));let signal,release;
+ const {ctx,node,timers}=setup(async(url,options)=>{
+  if(url.startsWith('https://download.example/')){
+   signal=options.signal;return {ok:true,json:()=>new Promise(resolve=>{release=resolve;})};
+  }
+  return s.fetch(url,options);
+ });
+ ctx.data=reg([row('local')]);const loading=ctx.loadCloud();await flush();expireCloudRequest(timers);await loading;
+ assert.equal(signal.aborted,true);assert.equal(node('cloudLoad').disabled,false);
+ assert.equal(ctx.data.records[0].id,'local');assert.equal(vm.runInContext('baseline',ctx),null);
+ release(reg([row('late')]));await flush();assert.equal(ctx.data.records[0].id,'local');
+});
+
+test('stalled silent sign-in is shared, exposes re-login and ignores late credentials',async()=>{
+ const {ctx,node,timers}=setup();let release,calls=0;
+ ctx.stalledToken=()=>{calls++;return new Promise(resolve=>{release=resolve;});};
+ vm.runInContext('client.acquireTokenSilent=stalledToken',ctx);
+ pending(ctx,reg([row('local')]));const loading=ctx.loadCloud();const another=assert.rejects(ctx.token(),/Microsoft/);
+ await flush();assert.equal(calls,1);expireCloudRequest(timers);await Promise.all([loading,another]);
+ assert.equal(node('cloudLogin').hidden,false);assert.equal(node('cloudLogin').disabled,false);
+ assert.equal(vm.runInContext('needsReauth',ctx),true);assert.equal(vm.runInContext('dirty',ctx),true);
+ assert.equal(timers.some(t=>t.ms===5000),false);
+ release({accessToken:'LATE'});await flush();
+ assert.equal(vm.runInContext('authReady',ctx),false);assert.equal(vm.runInContext('needsReauth',ctx),true);
+ vm.runInContext("client.acquireTokenSilent=async()=>({accessToken:'FRESH'})",ctx);
+ assert.equal(await ctx.token(),'FRESH');assert.equal(vm.runInContext('needsReauth',ctx),false);
+});
+
+test('timed out save rereads OneDrive before retry and does not upload the same change twice',async()=>{
+ const base=reg([row('a')]),s=server(base);let signal,release;
+ const {ctx,node,timers}=setup(async(url,options)=>{
+  const response=await s.fetch(url,options);
+  if(options?.method==='PUT'&&url.endsWith('/items/file/content')){
+   signal=options.signal;return {ok:true,json:()=>new Promise(resolve=>{release=resolve;})};
+  }
+  return response;
+ });
+ pending(ctx,reg([row('a',1500)]),base);
+ const saving=ctx.saveCloud();await flush();assert.equal(s.writes.length,1);expireCloudRequest(timers);await saving;
+ assert.equal(signal.aborted,true);assert.equal(vm.runInContext('dirty',ctx),true);
+ assert.equal(node('cloudSave').disabled,false);assert.notEqual(vm.runInContext('baseline',ctx),JSON.stringify(s.remote));
+ await ctx.loadCloud();assert.equal(s.writes.length,1);assert.equal(vm.runInContext('dirty',ctx),false);
+ release({id:'file',eTag:'late'});await flush();assert.notEqual(vm.runInContext('etag',ctx),'late');
+});
+
+test('empty Graph deletion responses finish without trying to decode JSON or keeping a timer',async()=>{
+ const {ctx,timers}=setup(async()=>({ok:true,status:204,json:async()=>{throw Error('empty body');}}));
+ await ctx.graph('/me/drive/items/example',{method:'DELETE'});assert.equal(timers.length,0);
+});
 test('folder paths encode special characters and reject traversal',()=>{const {ctx}=setup();assert.equal(vm.runInContext("configuredPath='Some Folder/Taxes';filePath()",ctx),'/me/drive/root:/Some%20Folder/Taxes/register-2025.json');assert.throws(()=>vm.runInContext("pathParts('a/../b')",ctx));});
-test('Graph requests use authenticated fixed origin',async()=>{let call;const {ctx}=setup(async(url,options)=>{call={url,options};return{ok:true};});await ctx.graph('/me/drive');assert.equal(call.url,'https://graph.microsoft.com/v1.0/me/drive');assert.equal(call.options.headers.Authorization,'Bearer TEST');});
+test('Graph requests use authenticated fixed origin',async()=>{let call;const {ctx}=setup(async(url,options)=>{call={url,options};return{ok:true,json:async()=>({})};});await ctx.graph('/me/drive');assert.equal(call.url,'https://graph.microsoft.com/v1.0/me/drive');assert.equal(call.options.headers.Authorization,'Bearer TEST');});
 test('stale pending flag clears automatically when local data equals OneDrive',async()=>{const data=reg([row('a')]),s=server(data),{ctx,storage}=setup(s.fetch);pending(ctx,data);storage.set('steuerraum-cloud-test-dirty','1');await ctx.loadCloud();assert.equal(vm.runInContext('dirty',ctx),false);assert.equal(storage.has('steuerraum-cloud-test-dirty'),false);assert.equal(s.writes.length,0);assert.equal(s.backups.length,0);});
 test('legacy differing versions get automatic cloud backup and concrete conflict',async()=>{const remote=reg([row('a',2000)]),s=server(remote),{ctx,node}=setup(s.fetch);pending(ctx,reg([row('a',1500)]));await ctx.saveCloud();assert.equal(s.backups.length,1);assert.equal(s.backups[0].local.records[0].amount,1500);assert.equal(s.backups[0].remote.records[0].amount,2000);assert.equal(s.writes.length,0);assert.equal(ctx.data.records[0].amount,1500);assert.equal(vm.runInContext('conflict',ctx),true);assert.equal(node('syncConflict').open,true);assert.match(node('syncConflicts').innerHTML,/1500/);assert.doesNotMatch(node('cloudStatus').textContent,/JSON/);});
 test('automatic recovery preserves cloud additions alongside unrelated local edits',async()=>{const base=reg([row('a')]),local=clone(base),remote=clone(base);local.records[0].amount=1500;remote.records.push(row('b'));const s=server(remote),{ctx}=setup(s.fetch);pending(ctx,local,base);await ctx.saveCloud();assert.equal(s.backups.length,1);assert.equal(s.writes.length,1);assert.equal(s.remote.records.length,2);assert.equal(s.remote.records[0].amount,1500);assert.equal(vm.runInContext('dirty',ctx),false);assert.equal(s.calls.find(c=>c.options.method==='PUT'&&c.url.endsWith('/items/file/content')).options.headers['If-Match'],'v1');});
