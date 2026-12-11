@@ -423,7 +423,7 @@ let expenseReceiptTimer=null,expenseReceiptRunning=false,completedExpenseReceipt
 
 function queueExpenseReceiptSync(){
   clearTimeout(expenseReceiptTimer);
-  expenseReceiptTimer=setTimeout(()=>void syncExpenseReceiptQueue(),350);
+  expenseReceiptTimer=setTimeout(async()=>{await syncBankPreviewQueue();await syncExpenseReceiptQueue();},350);
 }
 
 function receiptLogId(itemId,recordId){
@@ -642,7 +642,9 @@ async function syncExpenseReceiptQueue(manual=false){
     await archiveExpenseReceipts(root,documents,inbox.id,guard);
     if(ready.length===queue.groups.length)completedExpenseReceiptVersion=queueVersion;
     void refreshInboxAudit();
-    return {attached:documents.length,review:problems+(queue.review?.length||0)};
+    const additionalReview=(queue.review||[]).filter(entry=>!queue.groups.some(group=>group.logId===entry.id)&&
+      !verified.inboxProcessingLog?.some(log=>log.id===entry.id&&log.status==='attached')).length;
+    return {attached:documents.length,review:problems+additionalReview};
   }catch(error){
     if(manual)throw error;
     if(error.status===412)queueExpenseReceiptSync();
@@ -654,6 +656,101 @@ async function syncExpenseReceiptQueue(manual=false){
 }
 
 
-window.applySteuerraumInboxReceipts=()=>syncExpenseReceiptQueue(true);
-if(typeof setInterval==='function')setInterval(()=>{void refreshMissingExpenseDocuments();void syncExpenseReceiptQueue();},missingExpenseRefreshMs);
+
+const bankPreviewQueueFile='bank-import-previews.json';
+let bankPreviewRunning=false;
+function checkedBankPreview(register,proposal){
+  const entry=proposal.entry;
+  if(!entry||entry.status!=='needs_review'||entry.reviewStage!=='allocation'||entry.approvedAt||
+     !/^20\d{2}$/.test(String(entry.year))||!/^\w[\w-]{7,150}$/.test(entry.id)||
+     !/^[a-f0-9]{64}$/.test(entry.sourceHash)||!entry.sourceFileItemId||
+     !Array.isArray(entry.previewRows)||entry.previewRows.length<1||entry.previewRows.length>5000||
+     !Number.isSafeInteger(proposal.sourceFileSize)||!proposal.sourceFileHash||
+     SteuerraumFeatures.closedYear(register,entry.year))throw Error('Некоректний або закритий розподіл виписки');
+  if(entry.sourceRowCount!==entry.previewRows.length||
+     entry.sourceSignedTotalCents!==entry.previewRows.reduce((n,r)=>n+(r.direction==='credit'?r.amount:-r.amount),0))throw Error('Кількість або підсумок виписки не збігаються');
+  const collections={expense:'records',income:'incomeRecords',insurance:'insuranceRecords',tax:'taxPaymentRecords'};
+  const rows=entry.previewRows.map(row=>{
+    if(row.currency!=='EUR'||!['debit','credit'].includes(row.direction)||
+       !row.date?.startsWith(String(entry.year)+'-')||typeof row.company!=='string'||
+       typeof row.description!=='string'||typeof row.bankAccountKey!=='string')throw Error('Некоректний рядок виписки');
+    if(row.matchId){
+      const record=(register[collections[row.ledger]]||[]).find(r=>r.id===row.matchId);
+      if(!record||record.amount!==row.amount||record.date!==row.date||
+         record.company.normalize('NFKC').trim().toLowerCase()!==row.company.normalize('NFKC').trim().toLowerCase())throw Error('Раніше знайдений платіж змінився');
+      return {...row,included:false,category:record.category||row.category,
+        countryCode:record.countryCode||'',countryGroup:record.countryGroup||'',
+        ...(record.taxType?{taxType:record.taxType}:{})};
+    }
+    for(const [ledger,field] of Object.entries(collections)){
+      const known=(register[field]||[]).filter(r=>r.bankSourceKey===row.sourceKey||(r.bankSourceKeys||[]).includes(row.sourceKey));
+      if(known.length>1||known.length===1&&known[0].amount!==row.amount)throw Error('Суперечливий банківський ключ');
+      if(known.length===1)return {...row,ledger,matchId:known[0].id,included:false,
+        category:known[0].category||row.category,countryCode:known[0].countryCode||'',countryGroup:known[0].countryGroup||''};
+    }
+    return register.bankExclusions?.[row.sourceKey]?{...row,included:false}:row;
+  });
+  const result={...entry,previewRows:rows,reviewRequired:true};
+  SteuerraumFeatures.validateBankImports([result]);
+  // Use the existing allocation validator without posting any financial rows.
+  SteuerraumFeatures.saveStatementPreview({...register,bankImports:[...(register.bankImports||[]),result]},result.id,rows);
+  return result;
+}
+async function syncBankPreviewQueue(manual=false){
+  if(bankPreviewRunning)return {prepared:0};
+  if(busy||dirty||!cloudAccount||!configuredPath||needsReauth||conflict){
+    if(manual)throw Error('Дочекайся завершення синхронізації з OneDrive.');
+    return {prepared:0};
+  }
+  bankPreviewRunning=true;
+  const scope=cloudScope(),root=cloudRootPath();
+  const guard=()=>{if(scope!==cloudScope()||needsReauth||conflict||dirty||busy)throw Error('Підключення або локальні дані змінилися. Повтори перевірку.');};
+  try{
+    let meta;try{meta=await(await graph(root+'/'+bankPreviewQueueFile)).json();}
+    catch(error){if(error.status===404)return {prepared:0};throw error;}
+    const url=new URL(meta['@microsoft.graph.downloadUrl']);
+    if(url.protocol!=='https:'||!meta.eTag||meta.size>2*1024*1024)throw Error('Некоректна черга виписок');
+    const queue=await(await cloudJsonResponse(url.href,{cache:'no-store',credentials:'omit'})).json();
+    if(queue?.version!==1||!Array.isArray(queue.proposals)||queue.proposals.length>20)throw Error('Некоректна черга виписок');
+    const {item,remote}=await readRemote();guard();
+    const seen=new Set(),pending=[];
+    for(const proposal of queue.proposals){
+      const id=proposal.entry?.id;
+      if(seen.has(id))throw Error('Повторна заявка виписки');seen.add(id);
+      // Any existing ID belongs to the owner, including cancelled drafts and edited allocation.
+      if((remote.bankImports||[]).some(e=>e.id===id))continue;
+      const entry=checkedBankPreview(remote,proposal);
+      const file=await(await graph('/me/drive/items/'+encodeURIComponent(entry.sourceFileItemId)+'?$select=id,name,size,file,webUrl,parentReference,sharepointIds')).json();
+      guard();
+      const inbox=(await(await graph(root+'/INBOX?$select=id')).json()).id;
+      if(file.id!==entry.sourceFileItemId||file.size!==proposal.sourceFileSize||
+         file.file?.hashes?.quickXorHash!==proposal.sourceFileHash||file.parentReference?.id!==inbox)throw Error('Оригінал виписки змінився');
+      const web=new URL(file.webUrl);
+      const site=new URL(file.sharepointIds?.siteUrl);
+      if(web.protocol!=='https:'||!web.hostname.endsWith('.sharepoint.com')||site.origin!==web.origin||
+         !/^[0-9a-f-]{36}$/i.test(file.sharepointIds?.listItemUniqueId))throw Error('Некоректна адреса виписки');
+      pending.push({...entry,sourceUrl:invoiceStableUrl(file)});
+    }
+    if(!pending.length)return {prepared:0};
+    const next=validate({...remote,bankImports:[...(remote.bankImports||[]),...pending]});
+    SteuerraumFeatures.assertClosedYearsUnchanged(remote,next);
+    await backupRecovery(remote,remote,null);guard();
+    const latest=await(await graph(root+'/'+bankPreviewQueueFile+'?$select=eTag')).json();guard();
+    if(latest.eTag!==meta.eTag)throw Error('Черга виписок оновилася. Повтори перевірку.');
+    const saved=await(await graph('/me/drive/items/'+encodeURIComponent(item.id)+'/content',{
+      method:'PUT',headers:{'Content-Type':'application/json','If-Match':item.eTag},body:JSON.stringify(next)
+    })).json();
+    if(!saved.eTag)throw Error('OneDrive не підтвердив розподіл');
+    const verified=(await readRemote()).remote;guard();
+    if(pending.some(entry=>stable(verified.bankImports?.find(e=>e.id===entry.id))!==stable(entry)))throw Error('Розподіл ще не підтверджений OneDrive');
+    await syncCloud();
+    return {prepared:pending.length};
+  }catch(error){
+    if(manual)throw error;
+    if(typeof message==='function')message('Не вдалося підготувати розподіл виписки: '+error.message,true);
+    return {prepared:0};
+  }finally{bankPreviewRunning=false;}
+}
+window.applySteuerraumInboxReceipts=async()=>{const preview=await syncBankPreviewQueue(true);const receipts=await syncExpenseReceiptQueue(true);return {...receipts,prepared:preview.prepared};};
+if(typeof setInterval==='function')setInterval(()=>{void refreshMissingExpenseDocuments();void syncBankPreviewQueue();void syncExpenseReceiptQueue();},missingExpenseRefreshMs);
 init();

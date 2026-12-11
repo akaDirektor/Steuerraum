@@ -51,6 +51,79 @@ function server(remote){
 function pending(ctx,local,base=null){ctx.local=clone(local);ctx.base=base===null?null:clone(base);vm.runInContext("data=local;baseline=base?JSON.stringify(base):null;dirty=true;cloudFile='file';etag='v1';",ctx);}
 const flush=()=>new Promise(setImmediate);
 
+function bankPreviewFixture(){
+ const sourceKey='a'.repeat(64),entry={id:'bank-review-example',year:'2024',uploadedAt:'2024-12-01T10:00:00Z',
+  status:'needs_review',reviewStage:'allocation',reviewRequired:true,importScope:'income',importType:'business',
+  sourceHash:'b'.repeat(64),sourceFileItemId:'statement',sourceName:'statement.pdf',
+  periodFrom:'2024-01-01',coveredThrough:'2024-12-01',periodBasis:'statement',
+  sourceRowCount:1,sourceSignedTotalCents:1000,previewRows:[{sourceKey,date:'2024-01-02',valueDate:null,amount:1000,
+   currency:'EUR',direction:'credit',company:'Example payer',description:'Invoice example',bankAccountKey:'example-account',
+   bankReference:'',ledger:'income',included:true,category:'',countryGroup:'',matchId:null}]};
+ return {version:1,proposals:[{entry,sourceFileSize:100,sourceFileHash:'test-hash'}]};
+}
+function bankPreviewServer(remote,queue){
+ const s=server(remote);s.queueTag='q1';s.changedFile=false;s.changedQueue=false;
+ const fallback=s.fetch;s.fetch=async(url,options={})=>{
+  const json=(value,status=200)=>({ok:status<400,status,json:async()=>clone(value)});
+  if(url.includes('/bank-import-previews.json')){
+   if(url.includes('$select=eTag'))return json({eTag:s.changedQueue?'q2':s.queueTag});
+   return json({eTag:s.queueTag,size:100,'@microsoft.graph.downloadUrl':'https://queue.example/preview'});
+  }
+  if(url==='https://queue.example/preview')return json(queue);
+  if(url.includes('/items/statement?'))return json({id:'statement',size:s.changedFile?101:100,file:{hashes:{quickXorHash:'test-hash'}},
+   webUrl:'https://example.sharepoint.com/statement.pdf',parentReference:{id:'inbox'},
+   sharepointIds:{siteUrl:'https://example.sharepoint.com/site',listItemUniqueId:'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'}});
+  if(url.endsWith('/INBOX?$select=id'))return json({id:'inbox'});
+  return fallback(url,options);
+ };return s;
+}
+test('private bank queue prepares allocation only with backup, If-Match and readback; owner must post',async()=>{
+ const original=reg([row('existing')]),queue=bankPreviewFixture(),s=bankPreviewServer(original,queue),{ctx}=setup(s.fetch);
+ const result=await ctx.syncBankPreviewQueue(true);
+ assert.equal(result.prepared,1);assert.equal(s.backups.length,1);assert.equal(s.writes.length,1);
+ assert.deepEqual(s.remote.records,original.records);assert.equal(s.remote.incomeRecords,undefined);assert.equal(s.remote.bankExclusions,undefined);
+ assert.equal(s.remote.bankImports[0].reviewStage,'allocation');assert.equal(s.remote.bankImports[0].approvedAt,undefined);
+ assert.equal(s.remote.bankImports[0].previewRows[0].countryGroup,'');
+ assert.equal(s.calls.find(c=>c.options.method==='PUT'&&c.url.endsWith('/items/file/content')).options.headers['If-Match'],'v1');
+ const keys=Object.keys(s.remote).filter(k=>k!=='bankImports');assert.deepEqual(keys.sort(),Object.keys(original).sort());
+});
+test('existing bank drafts and cancelled imports retain owner choices without restoring or replacing rows',async()=>{
+ for(const status of ['needs_review','cancelled','completed']){
+  const queue=bankPreviewFixture(),entry={...queue.proposals[0].entry,status,previewRows:[],cancelledAt:'2024-12-02T00:00:00Z'};
+  const original={...reg([]),bankImports:[entry]},s=bankPreviewServer(original,queue),{ctx}=setup(s.fetch);
+  assert.equal((await ctx.syncBankPreviewQueue(true)).prepared,0);
+  assert.deepEqual(s.remote,original);assert.equal(s.writes.length,0);
+ }
+});
+test('bank queue detects changed source PDF, changed queue and backup failure before registry write',async()=>{
+ for(const condition of ['changedFile','changedQueue','failBackup']){
+  const s=bankPreviewServer(reg([]),bankPreviewFixture());s[condition]=true;const {ctx}=setup(s.fetch);
+  await assert.rejects(ctx.syncBankPreviewQueue(true));assert.equal(s.writes.length,0);assert.equal(s.remote.bankImports,undefined);
+ }
+});
+test('bank queue retains parallel registry edits when its conditional write loses a race',async()=>{
+ const s=bankPreviewServer(reg([]),bankPreviewFixture());s.race=true;const {ctx}=setup(s.fetch);
+ await assert.rejects(ctx.syncBankPreviewQueue(true));
+ assert.equal(s.writes.length,0);assert.equal(s.remote.records[0].id,'racing');
+ await ctx.syncBankPreviewQueue(true);
+ assert.equal(s.remote.records[0].id,'racing');assert.equal(s.remote.bankImports.length,1);
+});
+test('bank queue verifies source totals, unique keys, changed matches and closed years',()=>{
+ const {ctx}=setup(),queue=bankPreviewFixture(),proposal=queue.proposals[0],entry=proposal.entry;
+ assert.throws(()=>ctx.checkedBankPreview(reg([]),{...proposal,entry:{...entry,sourceSignedTotalCents:5}}));
+ assert.throws(()=>ctx.checkedBankPreview(reg([]),{...proposal,entry:{...entry,sourceRowCount:2,sourceSignedTotalCents:2000,previewRows:[...entry.previewRows,...entry.previewRows]}}));
+ assert.throws(()=>ctx.checkedBankPreview(reg([]),{...proposal,entry:{...entry,previewRows:[{...entry.previewRows[0],matchId:'missing'}]}}));
+ assert.throws(()=>ctx.checkedBankPreview({...reg([]),closedYears:{'2024':{closedAt:'2024-12-01T00:00:00Z'}}},proposal));
+});
+test('bank queue respects existing source keys and deleted-row exclusions without changing finance arrays',()=>{
+ const {ctx}=setup(),proposal=bankPreviewFixture().proposals[0],sourceKey=proposal.entry.previewRows[0].sourceKey;
+ const deleted=ctx.checkedBankPreview({...reg([]),bankExclusions:{[sourceKey]:{direction:'credit'}}},proposal);
+ assert.equal(deleted.previewRows[0].included,false);
+ const record={id:'income-existing',date:'2024-01-02',amount:1000,company:'Example payer',bankSourceKeys:[sourceKey],countryCode:'UA',countryGroup:'Drittland'};
+ const existing=ctx.checkedBankPreview({...reg([]),incomeRecords:[record]},proposal);
+ assert.equal(existing.previewRows[0].matchId,'income-existing');assert.equal(existing.previewRows[0].included,false);
+});
+
 test('old clean journal frees space before a real cache write and never uploads stale data',async()=>{
  const remote={...reg([row('remote')]),bankImports:[{previewRows:[{sourceKey:'example',description:'x'.repeat(12000)}]}]};
  const cached=reg([row('cached')]),storage=new Map(),key='steuerraum-cloud-test-journal-private%2Ffolder';

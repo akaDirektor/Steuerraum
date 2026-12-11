@@ -243,7 +243,7 @@ if(apply)apply.onclick=async()=>{
     if(typeof window.applySteuerraumInboxReceipts!=='function')throw Error('Онови сторінку Steuerraum.');
     const result=await window.applySteuerraumInboxReceipts();
     if(!result)throw Error('Черга змінилася. Застосунок повторить перевірку.');
-    message('Підтверджено документів: '+result.attached+'. Потребують уточнення: '+result.review+'.',result.review>0);
+    message((result.prepared?'Підготовлено розподіл виписки. Перевір його в «Імпорт виписки». ':'')+'Підтверджено документів: '+result.attached+'. Потребують уточнення: '+result.review+'.',result.review>0);
   }catch(error){message(error.message,true);}
   finally{apply.disabled=false;}
 };
