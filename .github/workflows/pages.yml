@@ -28,6 +28,7 @@ jobs:
           node --check app.js
           node --check cloud-entry.js
           node --check sync-core.js
+          node --check recovery-journal.js
           node --check features.js
           node --check tax-estimate.js
           node --check obligation-planning.js
@@ -44,6 +45,9 @@ jobs:
           npx --no-install esbuild accountant-entry.js --bundle --platform=browser --format=iife --target=es2022 --minify --outfile=_site/accountant-export.js
       - uses: actions/upload-pages-artifact@v3
         with:
+          name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
           path: _site
       - uses: actions/deploy-pages@v4
         id: deployment
+        with:
+          artifact_name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
