@@ -16,7 +16,7 @@ const documents=[],seenDocs=new Set();const addDocs=(ledger,rows)=>{for(const ro
 addDocs('Ausgaben',expenses);addDocs('Einnahmen',income);addDocs('Krankenversicherung',insurance);addDocs('Steuern',taxPayments);
 const related=[...new Map(journeyDetails.filter(x=>!x.inExpenseYear).map(x=>[x.record.id,x.record])).values()];addDocs('Reisezahlung aus anderem Jahr',related);
 const insuranceSummary=F.insuranceSummary(data,year),commute=F.commuteAllowance(data,year),settings=root.SteuerraumTax?.getSettings(data,year),annualObligations=(data.annualObligations||[]).filter(r=>String(r.year)===year),schedule=(data.paymentSchedule||[]).filter(r=>String(r.year)===year||forYear(r.dueDate,year)).map(r=>{const paid=root.SteuerraumPlanning?.linkedPaid(data,r)||0;return {...r,paid,remaining:Math.max(0,r.amount-paid)};});
-return {year,expenses,income:countries,insurance,taxPayments,annual,categories,groups,journeys,journeyDetails,documents,insuranceSummary,commute,settings,annualObligations,schedule,totals:{income:sum(income),expenses:sum(expenses),travel:travel.totals.total},unassignedTravel:travel.unassigned.length,missingCountries:countries.filter(r=>!r.countryCode).length};
+return {year,reviewRows:F.accountantReviewRows(data,year),expenses,income:countries,insurance,taxPayments,annual,categories,groups,journeys,journeyDetails,documents,insuranceSummary,commute,settings,annualObligations,schedule,totals:{income:sum(income),expenses:sum(expenses),travel:travel.totals.total},unassignedTravel:travel.unassigned.length,missingCountries:countries.filter(r=>!r.countryCode).length};
 }
 function excelDate(value){if(!value)return null;const date=new Date(value+'T00:00:00Z');if(!/^\d{4}-\d{2}-\d{2}$/.test(value)||!Number.isFinite(+date)||date.toISOString().slice(0,10)!==value)throw Error('Некоректна дата для звіту');return date;}
 const EUR='#,##0.00 "€";-#,##0.00 "€";0.00 "€"',GREEN='26775C',INK='24313C',MUTED='697970';
@@ -88,6 +88,12 @@ addOverview('Land des Zahlers noch nicht erfasst',m.missingCountries,'Anzahl Ein
 for(let row=4;row<=n;row++){const r=overview.getRow(row);r.eachCell(cell=>{cell.font={name:'Arial',size:10,color:{argb:'FF'+INK}};cell.alignment={vertical:'middle',wrapText:true};});}
 for(const row of [4,10,insuranceOverview]){overview.getRow(row).eachCell(cell=>{cell.font={name:'Arial',size:10,bold:true,color:{argb:'FF'+INK}};cell.border={bottom:{style:'thin',color:{argb:'FF'+GREEN}}};});}
 overview.getCell('B4').numFmt=overview.getCell('B10').numFmt=EUR;
+if(m.reviewRows.length){
+const review=add('Rückfragen',[14,22,28,15,28,46,54,24,18],9),names={expense:'Ausgaben',income:'Einnahmen',insurance:'Krankenversicherung',tax:'Steuern',ignore:'Nicht berücksichtigt'},states={record:'Im Register',draft:'Entwurf – nicht gebucht',deferred:'Nicht gebucht'};
+header(review,4,['Datum','Bereich','Firma','Betrag EUR','Kategorie','Beschreibung','Rückfrage an Steuerberatung','Status','Beleg']);
+m.reviewRows.forEach((r,index)=>{const n=5+index;dataRow(review,n,[excelDate(r.date),names[r.ledger],r.company,r.amount/100,r.category,r.description,r.question,states[r.status],'']);styleRow(review,n);review.getCell(n,1).numFmt='dd.mm.yyyy';review.getCell(n,4).numFmt=EUR;const link=(r.links||[]).find(l=>safeLink(l.url));setLink(review.getCell(n,9),link?safeLink(link.url):null);});
+review.views=[{state:'frozen',ySplit:4,showGridLines:false}];review.autoFilter={from:'A4',to:'I'+(4+m.reviewRows.length)};
+}
 for(const ws of Object.values(sheets)){finalizeRows(ws,4,ws.rowCount);ws.pageSetup.printArea='A1:'+ws.getColumn(printWidths[ws.name]).letter+ws.rowCount;}
 for(const row of [homeOverview,officeOverview]){const value=String(overview.getCell(row,2).value),lines=value.split(/\r?\n/).reduce((count,line)=>count+Math.max(1,Math.ceil(line.length/69)),0);overview.getRow(row).height=lines*14+8;}
 return {workbook:book,model:m};

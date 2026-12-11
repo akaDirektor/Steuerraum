@@ -151,6 +151,56 @@ function previewRows(entry){return Array.isArray(entry.previewRows)?entry.previe
 function saveStatementPreview(data,id,rows){rows=suggestStatementCountries(rows,data.incomeRecords||[]);rows=rows.map(row=>row?.ledger==='income'&&row.countryCode?withIncomeCountry(row,row.countryCode):row);const entry=(data.bankImports||[]).find(x=>x.id===id);if(!entry||['completed','cancelled'].includes(entry.status))throw Error('Виписку не знайдено, її вже внесено або завантаження видалено');const ids=new Set();for(const row of rows){if(!row||!/^[a-f0-9]{64}$/i.test(row.sourceKey)||ids.has(row.sourceKey)||!validDate(row.date)||!Number.isSafeInteger(row.amount)||row.amount<=0||!['expense','income','insurance','tax','ignore'].includes(row.ledger)||row.direction==='credit'&&row.ledger==='expense'||row.direction==='debit'&&row.ledger==='income')throw Error('Некоректний розподіл операції');ids.add(row.sourceKey);}const next={...data,bankImports:data.bankImports.map(x=>x.id===id?{...x,previewRows:rows,reviewRequired:true,reviewStage:'allocation',status:'needs_review'}:x)};assertClosedYearsUnchanged(data,next);return next;}
 
 
+// Adviser questions live outside financial rows and closed-year snapshots.
+const accountantLedgers={expense:'records',income:'incomeRecords',insurance:'insuranceRecords',tax:'taxPaymentRecords'};
+function validateAccountantReviews(notes){
+if(notes===undefined)return {};
+if(!notes||typeof notes!=='object'||Array.isArray(notes))throw Error('Некоректні примітки для бухгалтера');
+for(const [key,note] of Object.entries(notes))if(!note||note.id!==key||!key.match(/^(record|bank):/u)||key.length>500||!Object.hasOwn(accountantLedgers,note.ledger)||typeof note.pending!=='boolean'||typeof note.question!=='string'||note.question.length>4000||note.recordId!=null&&typeof note.recordId!=='string'||note.sourceKey!=null&&!/^[a-f0-9]{64}$/i.test(note.sourceKey))throw Error('Перевір примітку для бухгалтера');
+return {...notes};
+}
+function accountantRecordSources(record){return [...new Set([...(record?.bankSourceKeys||[]),...(record?.bankSourceKey?[record.bankSourceKey]:[])])];}
+function accountantTarget(data,target){
+let ledger=target.ledger,record=(data[accountantLedgers[ledger]]||[]).find(r=>r.id===target.recordId),row=null,entry=null;
+if(target.importId){entry=(data.bankImports||[]).find(e=>e.id===target.importId&&e.status!=='cancelled');row=entry?.previewRows?.find(r=>r.sourceKey===target.sourceKey);if(!row)throw Error('Операцію розподілу не знайдено');ledger=row.ledger;record=(data[accountantLedgers[ledger]]||[]).find(r=>r.id===row.matchId);}
+if(!record&&target.sourceKey){const matches=Object.entries(accountantLedgers).flatMap(([kind,field])=>(data[field]||[]).filter(r=>accountantRecordSources(r).includes(target.sourceKey)).map(record=>({ledger:kind,record})));if(matches.length===1){ledger=matches[0].ledger;record=matches[0].record;}}
+if(!Object.hasOwn(accountantLedgers,ledger)&&ledger!=='ignore'||!record&&!row)throw Error('Операцію не знайдено');
+return {ledger,record,row,entry,recordId:record?.id,sourceKey:target.sourceKey,sources:[...new Set([...accountantRecordSources(record),...(target.sourceKey?[target.sourceKey]:[])])]};
+}
+function accountantReviewState(data,target){
+const resolved=accountantTarget(data,target),matches=Object.values(data.accountantReviewNotes||{}).filter(note=>resolved.recordId&&note.ledger===resolved.ledger&&note.recordId===resolved.recordId||note.sourceKey&&resolved.sources.includes(note.sourceKey));
+return {...resolved,keys:matches.map(n=>n.id),pending:matches.some(n=>n.pending),question:[...new Set(matches.map(n=>n.question).filter(Boolean))].join('\n')};
+}
+function setAccountantReview(data,target,pending,question){
+validateAccountantReviews(data.accountantReviewNotes);
+if(typeof pending!=='boolean'||typeof question!=='string'||question.length>4000)throw Error('Примітка має містити до 4000 символів');
+const state=accountantReviewState(data,target),ledger=state.ledger==='ignore'?'expense':state.ledger;
+if(!state.keys.length&&!pending&&!question)return data;
+const id=state.keys[0]||(state.recordId?'record:'+ledger+':'+state.recordId:'bank:'+state.sourceKey),notes={...(data.accountantReviewNotes||{})};
+for(const key of state.keys)if(key!==id)delete notes[key];
+notes[id]={...notes[id],id,ledger,pending,question,...(state.recordId?{recordId:state.recordId}:{}),...(state.sourceKey?{sourceKey:state.sourceKey}:{}),...(state.entry?{importId:state.entry.id}:{})};
+const next={...data,accountantReviewNotes:notes};assertClosedYearsUnchanged(data,next);return next;
+}
+function accountantReviewRows(data,year=null){
+const result=[],seen=new Set();
+for(const note of Object.values(data.accountantReviewNotes||{})){
+if(!note.pending)continue;
+let target=note.recordId&&(data[accountantLedgers[note.ledger]]||[]).some(r=>r.id===note.recordId)?{ledger:note.ledger,recordId:note.recordId}:null;
+if(!target&&note.sourceKey){const matches=Object.entries(accountantLedgers).flatMap(([ledger,field])=>(data[field]||[]).filter(r=>accountantRecordSources(r).includes(note.sourceKey)).map(r=>({ledger,recordId:r.id})));if(matches.length===1)target=matches[0];}
+if(!target&&note.sourceKey){const entries=(data.bankImports||[]).filter(e=>e.status!=='cancelled'&&e.previewRows?.some(r=>r.sourceKey===note.sourceKey)).sort((a,b)=>(a.status==='completed')-(b.status==='completed')||String(b.uploadedAt).localeCompare(String(a.uploadedAt)));if(entries[0])target={importId:entries[0].id,sourceKey:note.sourceKey};}
+if(!target)continue;
+const state=accountantReviewState(data,target),record=state.record||state.row,key=state.recordId?'record:'+state.ledger+':'+state.recordId:'bank:'+state.sourceKey;
+if(seen.has(key)||year!=null&&!record.date?.startsWith(String(year)+'-'))continue;seen.add(key);
+result.push({key,target,date:record.date,amount:record.amount,company:record.company||'',description:record.description||'',category:record.category||'',ledger:state.ledger,question:state.question,links:record.links||[],status:state.record?'record':state.entry.status==='completed'?'deferred':'draft'});
+}
+return result.sort((a,b)=>a.date.localeCompare(b.date)||a.company.localeCompare(b.company));
+}
+function accountantReviewCsv(data,year=null,selection=null){
+const names={expense:'Ausgaben',income:'Einnahmen',insurance:'Krankenversicherung',tax:'Steuern',ignore:'Nicht berücksichtigt'},states={record:'Im Register',draft:'Entwurf – nicht gebucht',deferred:'Nicht gebucht'};
+const rows=[['Datum','Bereich','Firma','Betrag EUR','Kategorie','Beschreibung','Rückfrage an Steuerberatung','Status','Belege'],...(selection||accountantReviewRows(data,year)).map(r=>[r.date,names[r.ledger],r.company,(r.amount/100).toFixed(2).replace('.',','),r.category,r.description,r.question,states[r.status],r.links.map(l=>l.url).join(' ')])];
+return '\uFEFF'+rows.map(row=>row.map(csvCell).join(';')).join('\r\n');
+}
+
 function editStatementDescription(data,id,key,value){
 const entry=(data.bankImports||[]).find(e=>e.id===id);
 if(!entry||entry.reviewStage!=='allocation'||['completed','cancelled'].includes(entry.status))throw Error('Опис можна змінювати у поточному розподілі');
@@ -333,5 +383,5 @@ const plan=invoiceAttachmentPlan(data,batch),confirmed=new Set(plan.filter(p=>p.
 return {...data,inboxProcessingLog:(data.inboxProcessingLog||[]).map(r=>confirmed.has(r.id)?{...r,status:'attached',processedAt:at,message:'Інвойс прикріплено до наявного платежу; країну звірено'}:r)};
 }
 
-root.SteuerraumFeatures={editStatementDescription,applyStatementDescriptions,invoiceAttachmentPlan,applyInvoiceAttachments,confirmInvoiceAttachments,suggestStatementCountries,incomeCountries,incomeCountryName,incomeCountryGroup,withIncomeCountry,setIncomeCountries,requireStatementIncomeCountry,commuteAllowance,statementHasDeferredRows,filterStatementRows,statementRowSelected,statementSelectionRows,selectStatementRows,cancelStatementDraft,statementScopeAllows,setStatementImportScope,planStatementUndo,undoStatementImport,suggestStatementCategories,allocationSimilar,saveStatementPreview,commitStatementPreview,paymentArray,validatePaymentRecords,savePaymentRecord,removePaymentRecord,insuranceSummary,taxPaymentSummary,paymentCsv,applyPaymentStatement,inferBankPeriod,validateBankExclusions,incomeCountryGroups,validateIncomeRecords,incomeSummary,taxOverview,saveIncomeRecord,removeIncomeRecord,incomeCsv,BANK_REVIEW_CATEGORY,applyBankRows,resolveBankRow,validateAnnualDetails,saveAnnualDetails,validateBankImports,bankCoverage,annualSummaryCsv,completenessAudit,travelCostType,travelCity,suggestTrip,reopenYear,duplicateRecord,closedYear,validateClosedYears,assertClosedYearsUnchanged,closeYear,sameDocument,removeDocument,removeRecord,travelSelected,setTravelSelection,costTypes,validateTrips,tripTotals,travelSummary,documentGroups,documentDate,travelCsv};
+root.SteuerraumFeatures={validateAccountantReviews,accountantReviewState,setAccountantReview,accountantReviewRows,accountantReviewCsv,editStatementDescription,applyStatementDescriptions,invoiceAttachmentPlan,applyInvoiceAttachments,confirmInvoiceAttachments,suggestStatementCountries,incomeCountries,incomeCountryName,incomeCountryGroup,withIncomeCountry,setIncomeCountries,requireStatementIncomeCountry,commuteAllowance,statementHasDeferredRows,filterStatementRows,statementRowSelected,statementSelectionRows,selectStatementRows,cancelStatementDraft,statementScopeAllows,setStatementImportScope,planStatementUndo,undoStatementImport,suggestStatementCategories,allocationSimilar,saveStatementPreview,commitStatementPreview,paymentArray,validatePaymentRecords,savePaymentRecord,removePaymentRecord,insuranceSummary,taxPaymentSummary,paymentCsv,applyPaymentStatement,inferBankPeriod,validateBankExclusions,incomeCountryGroups,validateIncomeRecords,incomeSummary,taxOverview,saveIncomeRecord,removeIncomeRecord,incomeCsv,BANK_REVIEW_CATEGORY,applyBankRows,resolveBankRow,validateAnnualDetails,saveAnnualDetails,validateBankImports,bankCoverage,annualSummaryCsv,completenessAudit,travelCostType,travelCity,suggestTrip,reopenYear,duplicateRecord,closedYear,validateClosedYears,assertClosedYearsUnchanged,closeYear,sameDocument,removeDocument,removeRecord,travelSelected,setTravelSelection,costTypes,validateTrips,tripTotals,travelSummary,documentGroups,documentDate,travelCsv};
 })(globalThis);
