@@ -76,3 +76,5 @@
 #imports .importFold{min-width:0}
 #bankAllocationSection:not([open]){padding-bottom:0}
 #invoiceAttachmentPanel:has(>.importFold:not([open])){padding-bottom:0}
+
+.statementDescriptionEditor{display:grid;gap:6px;min-width:260px;max-width:440px;margin-top:8px}.statementDescriptionEditor label{font-size:12px}.statementDescriptionEditor textarea{width:100%;min-height:84px;resize:vertical;line-height:1.45;font:inherit;font-size:13px}.statementDescriptionEditor textarea[readonly]{background:#f6f8f7}.statementDescriptionEditor textarea:focus-visible{outline:2px solid #28795f;outline-offset:2px}.statementBankOriginal summary{cursor:pointer;font-size:12px;color:#596d62}.statementBankOriginal small{display:block;white-space:pre-wrap;overflow-wrap:anywhere;max-width:440px;color:#596d62;margin-top:6px}.statementDescriptionState{font-size:11px;color:#596d62}
