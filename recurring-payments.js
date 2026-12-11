@@ -1,0 +1,61 @@
+(function(root){
+'use strict';
+const defaults=[{id:'vodafone',name:'Vodafone',terms:['vodafone'],category:'',frequency:'unknown',startDate:'',endDate:''},{id:'sim24',name:'SIM24 / Drillisch',terms:['sim24','drillisch'],category:'',frequency:'unknown',startDate:'',endDate:''},{id:'telekom',name:'Telekom',terms:['telekom'],category:'',frequency:'flexible',startDate:'',endDate:''},{id:'office',name:'Оренда офісу',terms:[],category:'Büromiete/Raumkosten',frequency:'unknown',startDate:'',endDate:''}];
+const validDate=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(+new Date(value+'T12:00:00Z'))&&new Date(value+'T12:00:00Z').toISOString().slice(0,10)===value;
+const norm=value=>String(value||'').normalize('NFKC').trim().replace(/\s+/g,' ').toLowerCase();
+function safeUrl(value){try{const u=new URL(value);return u.protocol==='https:'?u.href:null;}catch{return null;}}
+function config(value,id){if(!value||value.id!==id||!/^[a-z0-9-]{1,80}$/.test(id)||typeof value.name!=='string'||!value.name.trim()||value.name.length>150||!Array.isArray(value.terms)||value.terms.length>20||value.terms.some(t=>typeof t!=='string'||!t.trim()||t.length>150)||typeof value.category!=='string'||!['unknown','monthly','flexible','annual'].includes(value.frequency)||value.startDate&&!validDate(value.startDate)||value.endDate&&!validDate(value.endDate)||value.startDate&&value.endDate&&value.startDate>value.endDate)throw Error('Перевір назву, постачальника й період послуги');return {...value,terms:[...value.terms]};}
+function validateSettings(settings){if(settings===undefined)return {};if(!settings||typeof settings!=='object'||Array.isArray(settings))throw Error('Некоректні регулярні платежі');for(const [id,value] of Object.entries(settings))config(value,id);return settings;}
+function validateChecks(checks){if(checks===undefined)return {};if(!checks||typeof checks!=='object'||Array.isArray(checks))throw Error('Некоректні позначки регулярних платежів');for(const [key,value] of Object.entries(checks))if(!/^\d{4}:[a-z0-9-]{1,80}:\d{2}:(payment|service)$/.test(key)||typeof value?.checked!=='boolean'||typeof value.note!=='string'||value.note.length>4000)throw Error('Некоректна примітка регулярного платежу');return checks;}
+function validateEvidence(evidence){
+if(!evidence||evidence.schemaVersion!==1||!Array.isArray(evidence.documents)||evidence.documents.length>2000||!evidence.services||typeof evidence.services!=='object'||Array.isArray(evidence.services))throw Error('Некоректний файл перевірки інвойсів');
+for(const [id,value] of Object.entries(evidence.services))config(value,id);
+if(evidence.documents.length&&!Number.isFinite(Date.parse(evidence.updatedAt)))throw Error('Немає дати перевірки інвойсів');
+const ids=new Set();for(const d of evidence.documents){if(!d||typeof d.id!=='string'||!d.id||ids.has(d.id)||!Object.hasOwn(evidence.services,d.serviceId)||!Number.isSafeInteger(d.amount)||d.amount<=0||d.currency!=='EUR'||!validDate(d.invoiceDate)||!safeUrl(d.url)||typeof d.name!=='string'||d.dueDate&&!validDate(d.dueDate)||d.serviceStart&&!validDate(d.serviceStart)||d.serviceEnd&&!validDate(d.serviceEnd)||d.serviceStart&&d.serviceEnd&&d.serviceEnd<d.serviceStart||d.recordId!=null&&typeof d.recordId!=='string'||d.periodIssue!=null&&(typeof d.periodIssue!=='string'||d.periodIssue.length>2000))throw Error('Перевір дату, суму та джерело інвойсу');ids.add(d.id);}
+return evidence;
+}
+function services(data,evidence=null){const map=new Map(defaults.map(s=>[s.id,{...s,terms:[...s.terms]}]));if(evidence){validateEvidence(evidence);for(const [id,value] of Object.entries(evidence.services))map.set(id,{...value,terms:[...value.terms]});}for(const [id,value] of Object.entries(validateSettings(data.recurringPaymentSettings)))map.set(id,config(value,id));return [...map.values()];}
+function mergeMetadata(current,incoming){
+const result={};for(const field of ['recurringPaymentSettings','recurringPaymentChecks']){
+ const validate=field==='recurringPaymentSettings'?validateSettings:validateChecks;validate(incoming[field]);const map={...(current[field]||{})};for(const [id,value] of Object.entries(incoming[field]||{})){if(Object.hasOwn(map,id)&&JSON.stringify(map[id])!==JSON.stringify(value))throw Error('Конфлікт перевірки регулярних платежів. Поточні примітки збережено.');map[id]=value;}if(current[field]!==undefined||incoming[field]!==undefined)result[field]=map;
+}return result;
+}
+function saveService(data,value){const next={...data,recurringPaymentSettings:{...(data.recurringPaymentSettings||{}),[value.id]:config(value,value.id)}};return next;}
+function checkKey(year,id,month,basis){if(!/^\d{4}$/.test(String(year))||!/^[a-z0-9-]{1,80}$/.test(id)||!Number.isInteger(month)||month<1||month>12||!['payment','service'].includes(basis))throw Error('Некоректний місяць перевірки');return year+':'+id+':'+String(month).padStart(2,'0')+':'+basis;}
+function saveCheck(data,year,id,month,basis,checked,note){if(typeof checked!=='boolean'||typeof note!=='string'||note.length>4000)throw Error('Примітка має містити до 4000 символів');const key=checkKey(year,id,month,basis);return {...data,recurringPaymentChecks:{...(data.recurringPaymentChecks||{}),[key]:{checked,note}}};}
+function matches(service,row){const company=norm(row.company),text=company||norm(row.bankDescription||row.description),terms=service.terms.map(norm);return terms.some(term=>text.includes(term))||!!service.category&&row.category===service.category;}
+function sources(record){return [...(record.bankSourceKeys||[]),...(record.bankSourceKey?[record.bankSourceKey]:[])];}
+function sameFile(link,doc){return !!link.driveItemId&&link.driveItemId===doc.id||safeUrl(link.url)===safeUrl(doc.url);}
+function documentMatches(doc,record){return record.amount===doc.amount&&(record.id===doc.recordId||(doc.sourceKey&&sources(record).includes(doc.sourceKey))||(record.links||[]).some(link=>sameFile(link,doc)));}
+function monthOfRecord(record,docs,basis){if(basis==='payment')return record.date.slice(0,7);const doc=docs.find(d=>documentMatches(d,record)&&d.serviceStart);return doc?.serviceStart.slice(0,7)||null;}
+function audit(data,year,{basis='payment',today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Berlin',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date()),evidence=null}={}){
+if(!/^\d{4}$/.test(String(year))||!['payment','service'].includes(basis)||!validDate(today))throw Error('Обери рік і вид перевірки');
+validateChecks(data.recurringPaymentChecks);const list=services(data,evidence),all=data.records||[],imports=(data.bankImports||[]).filter(e=>e.status!=='cancelled'),knownSources=new Set(all.flatMap(sources)),knownIds=new Set(all.map(r=>r.id));
+const sourceRows=[],seenSources=new Set();for(const entry of [...imports].sort((a,b)=>String(b.uploadedAt).localeCompare(String(a.uploadedAt))))for(const row of entry.previewRows||[]){if(row.direction!=='debit'||knownSources.has(row.sourceKey)||row.matchId&&knownIds.has(row.matchId)||seenSources.has(row.sourceKey))continue;seenSources.add(row.sourceKey);sourceRows.push({...row,importId:entry.id,importStatus:entry.status});}
+const rows=list.map(service=>{
+const records=all.filter(r=>matches(service,r)),docs=(evidence?.documents||[]).filter(d=>d.serviceId===service.id),pending=sourceRows.filter(r=>matches(service,r)),unplaced=records.filter(r=>basis==='service'&&!monthOfRecord(r,docs,basis)&&r.date.startsWith(String(year)+'-'));
+const cells=Array.from({length:12},(_,i)=>{
+const month=i+1,ym=year+'-'+String(month).padStart(2,'0'),payments=records.filter(r=>monthOfRecord(r,docs,basis)===ym),drafts=basis==='payment'?pending.filter(r=>r.date.startsWith(ym)):[],invoices=docs.filter(d=>{const match=records.find(r=>documentMatches(d,r));return (basis==='service'?d.serviceStart?.slice(0,7):match?match.date.slice(0,7):(d.dueDate||d.invoiceDate).slice(0,7))===ym;}),unmatched=invoices.filter(d=>!all.some(r=>documentMatches(d,r))),attached=payments.filter(r=>(r.links||[]).some(l=>safeUrl(l.url))),available=payments.filter(r=>!(r.links||[]).some(l=>safeUrl(l.url))&&invoices.some(d=>documentMatches(d,r))),missing=payments.length-attached.length-available.length;
+const inactive=!!service.startDate&&ym<service.startDate.slice(0,7)||!!service.endDate&&ym>service.endDate.slice(0,7),future=ym>today.slice(0,7),expected=unmatched.length&&unmatched.every(d=>d.dueDate&&d.dueDate>today),check=data.recurringPaymentChecks?.[checkKey(year,service.id,month,basis)]||{checked:false,note:''};
+let status=payments.length?'complete':'empty';if(missing)status='document_missing';else if(available.length)status='document_unattached';if(unmatched.length)status=expected?'expected':'invoice_without_payment';if(drafts.length)status='not_posted';if(invoices.some(d=>d.periodIssue))status='document_review';if(!payments.length&&!unmatched.length&&!drafts.length)status=inactive?'inactive':future?'future':service.frequency==='monthly'?'check':service.frequency==='flexible'||service.frequency==='annual'?'flexible':'empty';
+return {month,ym,status,records:payments,drafts,invoices,unmatched,attachedCount:attached.length,availableCount:available.length,missingCount:missing,amount:payments.reduce((n,r)=>n+r.amount,0),check};
+});return {service,cells,unplaced,unplacedDocuments:basis==='service'?docs.filter(d=>!d.serviceStart&&d.invoiceDate.startsWith(String(year)+'-')):[],count:cells.reduce((n,c)=>n+c.records.length,0),amount:cells.reduce((n,c)=>n+c.amount,0),missingCount:cells.reduce((n,c)=>n+c.missingCount,0)};
+});
+const assignments=new Map();for(const row of rows)for(const record of [...row.cells.flatMap(c=>c.records),...row.unplaced]){if(!assignments.has(record.id))assignments.set(record.id,new Set());assignments.get(record.id).add(row.service.id);}const ambiguousRecords=[...assignments].filter(([,ids])=>ids.size>1).map(([id,ids])=>({id,services:[...ids]}));
+const coverage=imports.filter(e=>String(e.year)===String(year)&&e.importScope!=='income'&&e.periodFrom&&e.coveredThrough).map(e=>({from:e.periodFrom,to:e.coveredThrough,account:e.bankAccountKey||null}));return {year:String(year),basis,today,rows,coverage,ambiguousRecords,evidenceAt:evidence?.updatedAt||null};
+}
+function availableUnattached(data,evidence,year){if(!evidence)return [];validateEvidence(evidence);return (data.records||[]).filter(r=>r.date.startsWith(String(year)+'-')&&!(r.links||[]).some(l=>safeUrl(l.url))&&evidence.documents.some(d=>documentMatches(d,r)));}
+function evidenceReviewLogs(data,evidence){
+validateEvidence(evidence);const log=new Map((data.inboxProcessingLog||[]).map(row=>[row.id,row]));let changed=false;
+for(const doc of evidence.documents){
+ if(evidence.services[doc.serviceId].invoiceOnly===true)continue;
+ const record=(data.records||[]).find(r=>documentMatches(doc,r)),attached=record&&(record.links||[]).some(l=>sameFile(l,doc));if(attached&&!doc.periodIssue)continue;
+ const id='recurring-document-'+doc.id+'-needs_review';if(log.has(id))continue;
+ const message=doc.periodIssue|| (record?'Інвойс знайдено; прив’язка до наявної оплати ще не збережена.':'Інвойс знайдено; відповідної оплати в наявному реєстрі немає.');
+ log.set(id,{id,sourcePackageId:doc.id,sourceHash:doc.sourceHash||'',processedAt:evidence.updatedAt,fileName:doc.name,documentUrl:doc.url,status:'needs_review',recordId:record?.id||null,ledger:'expense',message});changed=true;
+}
+return changed?{...data,inboxProcessingLog:[...log.values()]}:data;
+}
+function csv(model){const cell=value=>{let s=String(value??'');if(/^[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';},out=[['Service','Monat','Ansicht','Betrag EUR','Zahlungen im Register','Belege verknüpft','Belege unverknüpft','Belege fehlen','Vorschau nicht gebucht','Status','Kontrolliert','Notiz']];for(const row of model.rows)for(const c of row.cells)out.push([row.service.name,c.ym,model.basis,(c.amount/100).toFixed(2).replace('.',','),c.records.length,c.attachedCount,c.availableCount,c.missingCount,c.drafts.length,c.status,c.check.checked?'Ja':'Nein',c.check.note]);return '\uFEFF'+out.map(r=>r.map(cell).join(';')).join('\r\n');}
+root.SteuerraumRecurring={mergeMetadata,availableUnattached,evidenceReviewLogs,defaults,validateSettings,validateChecks,validateEvidence,services,saveService,saveCheck,audit,csv,safeUrl};
+})(globalThis);

@@ -233,6 +233,14 @@ async function refreshInboxAudit(){
   }finally{inboxBusy=false;}
 }
 window.refreshSteuerraumInbox=refreshInboxAudit;
+window.loadSteuerraumRecurringEvidence=async()=>{
+if(!cloudAccount||!configuredPath||needsReauth)throw Error('Підключіть OneDrive для перевірених інвойсів.');
+const scope=cloudScope();let evidence;
+try{evidence=await(await graph(cloudRootPath()+'/recurring-payment-evidence.json:/content')).json();}catch(error){if(error.status!==404)throw error;evidence={schemaVersion:1,services:{},documents:[]};}
+if(scope!==cloudScope()||needsReauth)throw Error('Підключення OneDrive змінилося. Повторіть перевірку.');
+return SteuerraumRecurring.validateEvidence(evidence);
+};
+
 
 const missingExpenseFile='missing-expense-documents.json';
 const missingExpenseRefreshMs=15*60*1000;
@@ -456,17 +464,46 @@ function validExpenseReceiptQueue(queue){
       targetIds.add(target.id);
     }
   }
+  if(queue.archiveOnly!==undefined){if(!Array.isArray(queue.archiveOnly)||queue.archiveOnly.length>100)throw Error('Некоректний архів INBOX');for(const doc of queue.archiveOnly){if(!doc.itemId||fileIds.has(doc.itemId)||hashes.has(doc.hash)||typeof doc.name!=='string'||!/\.pdf$/i.test(doc.name)||!Number.isSafeInteger(doc.size)||doc.size<=0||typeof doc.hash!=='string'||!doc.hash||!/^20\d{2}-\d{2}-\d{2}$/.test(doc.date))throw Error('Некоректний PDF для архіву');fileIds.add(doc.itemId);hashes.add(doc.hash);}}
+  for(const group of queue.groups)if(group.createInvoice)authorizedInvoiceRecord(group);
   return queue;
 }
 
 function matchingReceiptLink(record,doc){
-  return (record.links||[]).some(link=>link.driveItemId===doc.itemId||
+  return (record?.links||[]).some(link=>link.driveItemId===doc.itemId||
     link.sourceHash==='quickxor:'+doc.hash||(doc.url&&link.url===doc.url));
+}
+
+function authorizedInvoiceRecord(group){
+const entry=group.createInvoice;if(!entry)return null;
+if(group.ledger==='income'||group.documents.length!==1||group.targets.length!==1||entry.authorizedByOwner!==true||!Number.isFinite(Date.parse(entry.authorizedAt))||typeof entry.invoiceNumber!=='string'||!entry.invoiceNumber||typeof entry.category!=='string'||!entry.category||typeof entry.description!=='string'||!entry.description.trim()||entry.currency!=='EUR')throw Error('Немає явного дозволу власника на витрату за інвойсом');
+const doc=group.documents[0],target=group.targets[0];
+if(target.id!=='invoice-'+doc.itemId||target.date!==doc.date||target.amount<=0||target.date.startsWith('2025-')||typeof target.company!=='string'||!target.company.trim())throw Error('Некоректна витрата за інвойсом');
+return {id:target.id,date:target.date,amount:target.amount,company:target.company,description:entry.description,category:entry.category,type:'Digital',flag:false,travelIncluded:false,links:[],invoiceNumber:entry.invoiceNumber,invoiceSourceItemId:doc.itemId,recognitionBasis:'invoice'};
+}
+function invoiceCreationCandidate(register,group){
+const entry=authorizedInvoiceRecord(group);if(!entry)return null;
+if(SteuerraumFeatures.closedYear(register,entry.date.slice(0,4)))return null;
+const norm=value=>String(value||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+const existing=register.records.find(r=>r.id===entry.id);
+if(existing)return existing.invoiceSourceItemId===entry.invoiceSourceItemId?existing:null;
+if(register.records.some(r=>r.invoiceSourceItemId===entry.invoiceSourceItemId||r.invoiceNumber===entry.invoiceNumber&&norm(r.company)===norm(entry.company)||matchingReceiptLink(r,group.documents[0])||r.amount===entry.amount&&r.date.slice(0,7)===entry.date.slice(0,7)&&(norm(r.company)===norm(entry.company)||r.category===entry.category)))return null;
+return entry;
+}
+function appendArchivedInboxDocuments(register,documents,at){
+const entries=new Map((register.archivedInboxDocuments||[]).map(d=>[d.id,d])),log=new Map((register.inboxProcessingLog||[]).map(r=>[r.id,r]));
+for(const doc of documents){
+ entries.set(doc.itemId,{...(entries.get(doc.itemId)||{}),id:doc.itemId,name:doc.name,url:doc.url,documentDate:doc.date,sourceHash:'quickxor:'+doc.hash});
+ const id=doc.logId||'archived-invoice-'+doc.itemId;if(!log.has(id))log.set(id,{id,sourcePackageId:doc.itemId,sourceHash:'quickxor:'+doc.hash,processedAt:at,fileName:doc.name,documentUrl:doc.url,status:'needs_review',recordId:null,ledger:'expense',message:'Документ збережено в архіві без прив’язки до операції.'});
+}
+return {...register,archivedInboxDocuments:[...entries.values()],inboxProcessingLog:[...log.values()]};
 }
 
 function eligibleExpenseReceiptGroup(register,group){
   const source=group.ledger==='income'?(register.incomeRecords||[]):register.records;
-  const records=group.targets.map(target=>source.find(row=>row.id===target.id));
+  const candidate=group.createInvoice?invoiceCreationCandidate(register,group):null;
+  if(group.createInvoice&&!candidate)return false;
+  const records=group.targets.map(target=>source.find(row=>row.id===target.id)||candidate);
   if(records.some((record,i)=>{
     const target=group.targets[i];
     return !record||record.date!==target.date||record.amount!==target.amount||record.company!==target.company||
@@ -515,7 +552,10 @@ async function readReceiptDocument(doc,inboxId,requireInbox){
 
 function appendExpenseReceiptGroup(register,group,at){
   const ledger=group.ledger||'expense',field=ledger==='income'?'incomeRecords':'records';
-  const records=(register[field]||[]).map(record=>group.targets.some(t=>t.id===record.id)?{...record,
+  const candidate=group.createInvoice?invoiceCreationCandidate(register,group):null;
+  if(group.createInvoice&&!candidate)throw Error('Інвойс уже внесено або змінився можливий збіг');
+  const original=register[field]||[],base=candidate&&!original.some(r=>r.id===candidate.id)?[...original,candidate]:original;
+  const records=base.map(record=>group.targets.some(t=>t.id===record.id)?{...record,
     links:[...(record.links||[]).map(link=>{
       const direct=group.documents.find(doc=>doc.directLink===true&&verifiedReceiptLink(link,doc));
       return direct?{...link,url:direct.url}:link;
@@ -529,7 +569,7 @@ function appendExpenseReceiptGroup(register,group,at){
     if(doc.directLink===true&&prior?.status==='attached')log.set(id,{...prior,documentUrl:doc.url});
     else if(prior?.status!=='attached')log.set(id,{id,sourcePackageId:doc.itemId,sourceHash:'quickxor:'+doc.hash,
       processedAt:at,fileName:doc.name,documentUrl:doc.url,status:'attached',recordId:target.id,
-      ledger,message:'Документ прикріплено до наявної операції'});
+      ledger,message:group.createInvoice?'Інвойс внесено за прямим дорученням власника.':'Документ прикріплено до наявної операції'});
   }
   return {...register,[field]:records,inboxProcessingLog:[...log.values()]};
 }
@@ -578,7 +618,9 @@ async function syncExpenseReceiptQueue(manual=false){
     const response=await cloudJsonResponse(url.href,{cache:'no-store',credentials:'omit'});
     if(!response.ok)throw Error('Черга рахунків недоступна');
     const queue=validExpenseReceiptQueue(await response.json());
-    if(!queue.groups.length&&!queue.review?.length)return {attached:0,review:0};
+    const createsInvoices=queue.groups.some(group=>group.createInvoice);
+    if(createsInvoices){await syncCloud();guard();if(dirty||busy){queueExpenseReceiptSync();if(manual)throw Error('Дочекайтеся збереження поточних змін. Обробка інвойсів повториться автоматично.');return;}}
+    if(!queue.groups.length&&!queue.review?.length&&!queue.archiveOnly?.length)return {attached:0,review:0};
     const inbox=await(await graph(root+'/INBOX?$select=id')).json();
     const {item,remote}=await readRemote();
     guard();
@@ -595,6 +637,10 @@ async function syncExpenseReceiptQueue(manual=false){
         ready.push({...group,documents});
       }catch(error){problems++;console.warn('Steuerraum: PDF потребує перевірки.',error.message);}
     }
+    const archiveOnly=[];
+    for(const doc of queue.archiveOnly||[]){
+      try{guard();if(SteuerraumFeatures.closedYear(remote,doc.date.slice(0,4)))throw Error('Рік закритий');const known=(remote.archivedInboxDocuments||[]).some(d=>d.id===doc.itemId&&d.sourceHash==='quickxor:'+doc.hash);archiveOnly.push({...await readReceiptDocument(doc,inbox.id,!known),ledger:'expense'});}catch(error){problems++;console.warn('Steuerraum: не вдалося перевірити документ архіву.',error.message);}
+    }
     const at=new Date().toISOString();
     let next=ready.reduce((register,group)=>appendExpenseReceiptGroup(register,group,at),remote);
     if(queue.review?.length){
@@ -609,6 +655,7 @@ async function syncExpenseReceiptQueue(manual=false){
       }
       next={...next,inboxProcessingLog:[...log.values()]};
     }
+    if(archiveOnly.length)next=appendArchivedInboxDocuments(next,archiveOnly,at);
     next=validate(next);
     let verified=remote;
     if(stable(next)!==stable(remote)){
@@ -619,6 +666,7 @@ async function syncExpenseReceiptQueue(manual=false){
       const currentQueue=await(await graph(root+'/'+expenseReceiptQueueFile+'?$select=eTag')).json();
       guard();
       if(currentQueue.eTag!==queueFile.eTag){queueExpenseReceiptSync();return;}
+      if(createsInvoices&&(dirty||busy)){queueExpenseReceiptSync();if(manual)throw Error('Поточні зміни ще зберігаються. Повторіть після синхронізації.');return;}
       const saved=await(await graph('/me/drive/items/'+encodeURIComponent(item.id)+'/content',{
         method:'PUT',headers:{'Content-Type':'application/json','If-Match':item.eTag},body:JSON.stringify(next),
       })).json();
@@ -639,12 +687,14 @@ async function syncExpenseReceiptQueue(manual=false){
     if(documents.length!==ready.reduce((total,group)=>total+group.documents.length,0)){
       throw Error('OneDrive не підтвердив усі вкладення');
     }
-    await archiveExpenseReceipts(root,documents,inbox.id,guard);
-    if(ready.length===queue.groups.length)completedExpenseReceiptVersion=queueVersion;
+    const verifiedArchives=archiveOnly.filter(doc=>(verified.archivedInboxDocuments||[]).some(row=>row.id===doc.itemId&&row.url===doc.url&&row.sourceHash==='quickxor:'+doc.hash)&&verified.inboxProcessingLog?.some(row=>row.id===(doc.logId||'archived-invoice-'+doc.itemId)&&row.documentUrl===doc.url));
+    if(verifiedArchives.length!==archiveOnly.length)throw Error('OneDrive не підтвердив збереження документів архіву');
+    await archiveExpenseReceipts(root,[...documents,...verifiedArchives],inbox.id,guard);
+    if(ready.length===queue.groups.length&&verifiedArchives.length===(queue.archiveOnly||[]).length)completedExpenseReceiptVersion=queueVersion;
     void refreshInboxAudit();
     const additionalReview=(queue.review||[]).filter(entry=>!queue.groups.some(group=>group.logId===entry.id)&&
       !verified.inboxProcessingLog?.some(log=>log.id===entry.id&&log.status==='attached')).length;
-    return {attached:documents.length,review:problems+additionalReview};
+    return {attached:documents.length,archived:verifiedArchives.length,review:problems+additionalReview};
   }catch(error){
     if(manual)throw error;
     if(error.status===412)queueExpenseReceiptSync();

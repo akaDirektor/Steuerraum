@@ -1,0 +1,44 @@
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const c={URL,Date,Intl};vm.runInNewContext(fs.readFileSync('recurring-payments.js','utf8'),c);const R=c.SteuerraumRecurring,plain=x=>JSON.parse(JSON.stringify(x));
+const sourceKey='a'.repeat(64),record={id:'payment',date:'2026-02-05',amount:2500,company:'Vodafone Example',description:'Original payment · owner explanation',category:'Telefon/Internet',travelIncluded:false,bankSourceKeys:[sourceKey],links:[]};
+function fixture(){return {records:[structuredClone(record)],incomeRecords:[],insuranceRecords:[],taxPaymentRecords:[],bankImports:[{id:'bank',year:'2026',status:'completed',reviewStage:'posted',importScope:'expenses',uploadedAt:'2026-03-01T00:00:00Z',periodFrom:'2026-01-01',coveredThrough:'2026-02-20',previewRows:[{sourceKey,date:record.date,amount:2500,direction:'debit',company:record.company,description:'Bank original',ledger:'expense',matchId:'payment',included:false}]}],closedYears:{'2025':{closedAt:'2026-01-01T00:00:00Z'}},inboxProcessingLog:[{id:'unrelated',status:'needs_review'}]};}
+function evidence(){return {schemaVersion:1,updatedAt:'2026-02-20T12:00:00Z',services:{vodafone:{id:'vodafone',name:'Vodafone Example',terms:['vodafone'],category:'',frequency:'monthly',startDate:'2026-01-15',endDate:''}},documents:[{id:'file',serviceId:'vodafone',name:'Example.pdf',url:'https://example.sharepoint.com/private/example.pdf',invoiceNumber:'EX-1',invoiceDate:'2026-01-31',dueDate:'2026-02-05',serviceStart:'2026-01-01',serviceEnd:'2026-01-31',amount:2500,currency:'EUR',recordId:'payment',sourceKey}]};}
+function audit(data=fixture(),proof=evidence(),basis='payment',year='2026'){return R.audit(data,year,{basis,evidence:proof,today:'2026-02-20'});}
+const supplier=model=>model.rows.find(r=>r.service.id==='vodafone');
+test('audit is read-only and distinguishes found invoices from actual attachment completeness',()=>{
+const d=fixture(),before=JSON.stringify(d),e=evidence(),row=supplier(audit(d,e));assert.equal(row.cells[1].status,'document_unattached');assert.equal(row.cells[1].attachedCount,0);assert.equal(row.cells[1].availableCount,1);assert.equal(R.availableUnattached(d,e,'2026').length,1);assert.equal(JSON.stringify(d),before);d.records[0].links=[{driveItemId:'file',url:e.documents[0].url}];const linked=supplier(audit(d,e)).cells[1];assert.equal(linked.status,'complete');assert.equal(linked.attachedCount,1);assert.equal(R.availableUnattached(d,e,'2026').length,0);
+});
+test('payment view and service view retain real payment dates and support service periods in the previous year',()=>{
+const d=fixture(),e=evidence();e.documents[0].serviceStart='2025-12-01';e.documents[0].serviceEnd='2025-12-31';assert.equal(supplier(audit(d,e,'payment')).cells[1].amount,2500);assert.equal(supplier(audit(d,e,'service','2025')).cells[11].amount,2500);assert.equal(d.records[0].date,'2026-02-05');assert.equal(supplier(audit(d,e,'service')).amount,0);
+});
+test('future direct debit is expected, unsupported empty months are not called overdue, and contract bounds are respected',()=>{
+const d=fixture(),e=evidence();e.documents.push({...e.documents[0],id:'future',recordId:undefined,sourceKey:undefined,invoiceDate:'2026-02-20',dueDate:'2026-02-25',serviceStart:'2026-02-01',serviceEnd:'2026-02-28'});const row=supplier(audit(d,e));assert.equal(row.cells[1].status,'expected');assert.equal(row.cells[2].status,'future');e.services.vodafone.startDate='2026-02-01';assert.equal(supplier(audit(d,e)).cells[0].status,'inactive');assert.equal(row.cells[1].records.length,1);
+});
+test('prepaid top-ups are counted individually and empty prepaid months are not missing monthly bills',()=>{
+const d=fixture();d.records=[{...record,id:'topup1',company:'TELEKOM',amount:1500,date:'2026-01-02'},{...record,id:'topup2',company:'TELEKOM',amount:1500,date:'2026-01-30'}];d.bankImports=[];const model=R.audit(d,'2026',{today:'2026-02-20'}),row=model.rows.find(r=>r.service.id==='telekom');assert.equal(row.cells[0].records.length,2);assert.equal(row.cells[0].amount,3000);assert.equal(row.cells[1].status,'flexible');
+});
+test('unposted and excluded source movements are visible for review without being included in paid totals or duplicated across scopes',()=>{
+const d=fixture(),row={sourceKey:'b'.repeat(64),date:'2026-02-10',amount:2500,direction:'debit',company:'Vodafone Example',description:'Source',ledger:'ignore',included:false};d.bankImports[0].previewRows.push(row);d.bankImports.push({...d.bankImports[0],id:'repeat',importScope:'all'});const feb=supplier(audit(d)).cells[1];assert.equal(feb.status,'not_posted');assert.equal(feb.drafts.length,1);assert.equal(feb.records.length,1);assert.equal(feb.amount,2500);assert.equal(d.records.length,1);assert.equal(d.bankExclusions,undefined);
+});
+test('cancelled source drafts never reappear and manual invoice-date changes on matched records do not make duplicate previews',()=>{
+const d=fixture();d.records[0].date='2026-02-01';d.bankImports[0].previewRows[0].matchId='payment';d.bankImports.push({id:'cancelled',status:'cancelled',previewRows:[{sourceKey:'c'.repeat(64),date:'2026-02-10',direction:'debit',company:'Vodafone'}]});assert.equal(supplier(audit(d)).cells[1].drafts.length,0);
+});
+test('unknown and contradictory service periods stay outside service-month amounts and retain their issue',()=>{
+const d=fixture(),e=evidence();delete e.documents[0].serviceStart;delete e.documents[0].serviceEnd;e.documents[0].periodIssue='Source has conflicting and invalid dates';const row=supplier(audit(d,e,'service'));assert.equal(row.unplaced.length,1);assert.equal(row.unplacedDocuments.length,1);assert.equal(row.amount,0);assert.equal(supplier(audit(d,e)).cells[1].status,'document_review');
+});
+test('settings and month notes survive JSON reload and preserve every financial and allocation object',()=>{
+const d=fixture(),next=R.saveService(d,{id:'custom',name:'Workspace',terms:['workspace'],category:'Büromiete/Raumkosten',frequency:'monthly',startDate:'',endDate:''}),noted=R.saveCheck(next,'2026','custom',1,'payment',true,'Discuss payment account');for(const key of Object.keys(d))assert.equal(noted[key],d[key]);const loaded=plain(noted);assert.equal(R.services(loaded).find(r=>r.id==='custom').name,'Workspace');assert.equal(R.audit(loaded,'2026',{today:'2026-02-20'}).rows.find(r=>r.service.id==='custom').cells[0].check.note,'Discuss payment account');
+});
+test('pending invoice logs are stable, expense-only metadata and never claim an attachment or create payments',()=>{
+const d=fixture(),e=evidence(),next=R.evidenceReviewLogs(d,e);assert.equal(next.records,d.records);assert.equal(next.bankImports,d.bankImports);assert.equal(next.inboxProcessingLog.length,2);assert.equal(next.inboxProcessingLog[1].status,'needs_review');assert.equal(next.inboxProcessingLog[1].ledger,'expense');assert.equal(next.inboxProcessingLog[1].recordId,'payment');assert.equal(R.evidenceReviewLogs(next,e),next);const orphan=structuredClone(e);delete orphan.documents[0].recordId;delete orphan.documents[0].sourceKey;const pending=R.evidenceReviewLogs(d,orphan);assert.equal(pending.inboxProcessingLog[1].recordId,null);assert.equal(d.records.length,1);
+});
+test('evidence validation rejects impossible dates, unsupported currency, duplicate documents and insecure links',()=>{
+for(const patch of [{dueDate:'2026-02-31'},{amount:-1},{currency:'USD'},{url:'javascript:alert(1)'}]){const e=evidence();Object.assign(e.documents[0],patch);assert.throws(()=>R.validateEvidence(e));}const e=evidence();e.documents.push({...e.documents[0]});assert.throws(()=>R.validateEvidence(e));assert.throws(()=>R.saveCheck(fixture(),'2026','vodafone',13,'payment',true,''));
+});
+test('CSV exports checked month notes with formula escaping and never exposes unrelated register fields',()=>{
+let d=fixture();d.accessToken='SECRET';d=R.saveCheck(d,'2026','vodafone',2,'payment',true,'=Example\nReview; question');const csv=R.csv(audit(d));assert.ok(csv.includes("'=Example"));assert.ok(csv.includes('Review; question'));assert.ok(!csv.includes('SECRET'));assert.ok(csv.includes('25,00'));
+});
+
+test('backup import merges unrelated recurring settings and notes but refuses to replace a different existing question',()=>{
+const current=R.saveCheck(fixture(),'2026','vodafone',1,'payment',true,'Owner question'),incoming=R.saveCheck(fixture(),'2026','sim24',2,'payment',false,'Other question'),result=R.mergeMetadata(current,incoming);assert.equal(Object.keys(result.recurringPaymentChecks).length,2);const conflict=R.saveCheck(fixture(),'2026','vodafone',1,'payment',true,'Different imported question');assert.throws(()=>R.mergeMetadata(current,conflict),/Конфлікт/);assert.equal(Object.values(current.recurringPaymentChecks)[0].note,'Owner question');
+});
