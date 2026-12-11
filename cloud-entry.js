@@ -676,8 +676,9 @@ function checkedBankPreview(register,proposal){
        typeof row.description!=='string'||typeof row.bankAccountKey!=='string')throw Error('Некоректний рядок виписки');
     if(row.matchId){
       const record=(register[collections[row.ledger]]||[]).find(r=>r.id===row.matchId);
-      if(!record||record.amount!==row.amount||record.date!==row.date||
-         record.company.normalize('NFKC').trim().toLowerCase()!==row.company.normalize('NFKC').trim().toLowerCase())throw Error('Раніше знайдений платіж змінився');
+      const knownSource=record&&(record.bankSourceKey===row.sourceKey||(record.bankSourceKeys||[]).includes(row.sourceKey));
+      if(!record||record.amount!==row.amount||!knownSource&&(record.date!==row.date||
+         record.company.normalize('NFKC').trim().toLowerCase()!==row.company.normalize('NFKC').trim().toLowerCase()))throw Error('Раніше знайдений платіж змінився');
       return {...row,included:false,category:record.category||row.category,
         countryCode:record.countryCode||'',countryGroup:record.countryGroup||'',
         ...(record.taxType?{taxType:record.taxType}:{})};

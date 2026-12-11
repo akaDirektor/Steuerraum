@@ -123,6 +123,17 @@ test('bank queue respects existing source keys and deleted-row exclusions withou
  const existing=ctx.checkedBankPreview({...reg([]),incomeRecords:[record]},proposal);
  assert.equal(existing.previewRows[0].matchId,'income-existing');assert.equal(existing.previewRows[0].included,false);
 });
+test('confirmed source keys preserve owner merchant and date edits when reviewing an overlapping bank file',()=>{
+ const {ctx}=setup(),proposal=bankPreviewFixture().proposals[0],sourceKey=proposal.entry.previewRows[0].sourceKey;
+ const record={id:'owner-row',date:'2024-01-01',amount:1000,company:'Owner merchant',category:'Owner category',bankSourceKeys:[sourceKey]};
+ const before={...reg([]),incomeRecords:[record]};
+ const linked={...proposal,entry:{...proposal.entry,previewRows:[{...proposal.entry.previewRows[0],matchId:record.id}]}};
+ const result=ctx.checkedBankPreview(before,linked);
+ assert.equal(result.previewRows[0].matchId,record.id);assert.equal(result.previewRows[0].included,false);
+ assert.equal(result.previewRows[0].date,'2024-01-02');assert.equal(before.incomeRecords[0].company,'Owner merchant');
+ assert.throws(()=>ctx.checkedBankPreview({...before,incomeRecords:[{...record,amount:900}]},linked));
+ assert.throws(()=>ctx.checkedBankPreview({...before,incomeRecords:[{...record,bankSourceKeys:[]}]},linked));
+});
 
 test('old clean journal frees space before a real cache write and never uploads stale data',async()=>{
  const remote={...reg([row('remote')]),bankImports:[{previewRows:[{sourceKey:'example',description:'x'.repeat(12000)}]}]};
