@@ -4,20 +4,26 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const clone=x=>JSON.parse(JSON.stringify(x));
 const row=(id,amount=1000)=>({id,date:'2024-01-02',amount,category:'Example',description:'Example '+id,company:'Example',links:[]});
 const reg=rows=>({records:rows,categories:[],trips:[],closedYears:{}});
-function setup(fetchImpl){
- const nodes=new Map(),storage=new Map(),timers=[];
+function setup(fetchImpl,options={}){
+ const nodes=new Map(),storage=options.storage||new Map(),timers=[];
+ function writeStorage(key,value){
+  const size=[...storage].filter(([k])=>k!==key).reduce((n,[k,v])=>n+k.length+v.length,0)+key.length+value.length;
+  if(size>(options.quota??Infinity)){const error=Error('The quota has been exceeded.');error.name='QuotaExceededError';throw error;}
+  storage.set(key,value);
+ }
  const node=id=>{if(!nodes.has(id))nodes.set(id,{textContent:'',innerHTML:'',className:'',disabled:false,hidden:false,open:false,showModal(){this.open=true;},close(){this.open=false;}});return nodes.get(id);};
  let uid=0;const events={};const ctx=vm.createContext({
  console,URL,JSON,Date,Error,AbortController,encodeURIComponent,crypto:{randomUUID:()=>String(++uid)},setTimeout:(fn,ms)=>{const id=++uid;timers.push({id,fn,ms});return id;},clearTimeout(id){const i=timers.findIndex(t=>t.id===id);if(i>=0)timers.splice(i,1);},
  PublicClientApplication:class{async acquireTokenSilent(){return{accessToken:'TEST'};}async initialize(){}async handleRedirectPromise(){return null;}getActiveAccount(){return {homeAccountId:'test',username:'test@example.org'};}setActiveAccount(){}getAllAccounts(){return[];}},
  InteractionRequiredAuthError:class extends Error{},
  location:{origin:'https://example.org',pathname:'/Steuerraum/'},document:{getElementById:node,querySelectorAll:()=>[]},
- localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
+ localStorage:{getItem:k=>storage.get(k)||null,setItem:writeStorage,removeItem:k=>storage.delete(k)},
  window:{addEventListener:(event,fn)=>events[event]=fn},fetch:fetchImpl,confirm:()=>false,prompt:()=>null,
  data:reg([]),year:'2024',validate:x=>x,money:n=>String(n),render:()=>{},
- persist(next){ctx.data=next;return true;}
+ persist(next){try{if(options.persistToStorage)writeStorage('steuerraum-v1',JSON.stringify(next));ctx.data=next;return true;}catch{return false;}}
  });
  vm.runInContext(fs.readFileSync('sync-core.js','utf8').replace(/^export /gm,''),ctx);
+ vm.runInContext(fs.readFileSync('recovery-journal.js','utf8').replace(/^export /gm,''),ctx);
  vm.runInContext(fs.readFileSync('features.js','utf8'),ctx);
  vm.runInContext(fs.readFileSync('expense-document-export.js','utf8').replace(/^export /gm,''),ctx);
  const source=fs.readFileSync('cloud-entry.js','utf8').replace(/^import .*;\n/gm,'').replace(/\ninit\(\);\s*$/,'');
@@ -44,6 +50,87 @@ function server(remote){
 }
 function pending(ctx,local,base=null){ctx.local=clone(local);ctx.base=base===null?null:clone(base);vm.runInContext("data=local;baseline=base?JSON.stringify(base):null;dirty=true;cloudFile='file';etag='v1';",ctx);}
 const flush=()=>new Promise(setImmediate);
+
+test('old clean journal frees space before a real cache write and never uploads stale data',async()=>{
+ const remote={...reg([row('remote')]),bankImports:[{previewRows:[{sourceKey:'example',description:'x'.repeat(12000)}]}]};
+ const cached=reg([row('cached')]),storage=new Map(),key='steuerraum-cloud-test-journal-private%2Ffolder';
+ storage.set('steuerraum-v1',JSON.stringify(cached));
+ storage.set(key,JSON.stringify({version:2,path:'private/folder',pending:false,base:remote,local:remote}));
+ storage.set('unrelated','keep');
+ const s=server(remote),{ctx,node}=setup(s.fetch,{storage,quota:30000,persistToStorage:true});
+ ctx.data=cached;await ctx.loadCloud();
+ assert.equal(storage.has(key),false);assert.equal(storage.get('unrelated'),'keep');
+ assert.equal(JSON.parse(storage.get('steuerraum-v1')).records[0].id,'remote');
+ assert.equal(node('storage').textContent,'✓ Синхронізовано з OneDrive');assert.equal(s.writes.length,0);
+});
+
+test('legacy pending journal compacts atomically before restoring cache under a quota',()=>{
+ const base={...reg([row('a')]),bankImports:[{previewRows:[{description:'x'.repeat(12000)}]}]};
+ const local=clone(base);local.records[0].amount=1800;
+ const storage=new Map(),key='steuerraum-cloud-test-journal-private%2Ffolder';
+ storage.set('steuerraum-v1',JSON.stringify(reg([])));
+ storage.set(key,JSON.stringify({version:2,path:'private/folder',pending:true,base,local}));
+ storage.set('other-account-pending','untouched');
+ const {ctx}=setup(undefined,{storage,quota:30000,persistToStorage:true});
+ ctx.recoverJournal();
+ assert.equal(ctx.data.records[0].amount,1800);assert.equal(vm.runInContext('baseData().records[0].amount',ctx),1000);
+ assert.equal(JSON.parse(storage.get(key)).version,3);assert.ok(storage.get(key).length<14000);
+ assert.equal(storage.get('other-account-pending'),'untouched');
+ const restarted=setup(undefined,{storage,quota:30000,persistToStorage:true});
+ restarted.ctx.recoverJournal();
+ assert.equal(restarted.ctx.data.records[0].amount,1800);
+ assert.equal(vm.runInContext('baseData().records[0].amount',restarted.ctx),1000);
+});
+
+test('compact pending journal restores three-way conflicts and cloud backup after restart',async()=>{
+ const base=reg([row('a')]),local=reg([row('a',1800)]),remote=reg([row('a',1900)]);
+ const first=setup();pending(first.ctx,local,base);first.ctx.remember();
+ const s=server(remote),{ctx,node}=setup(s.fetch,{storage:first.storage});
+ ctx.recoverJournal();await ctx.loadCloud();
+ assert.equal(s.backups.length,1);assert.equal(s.backups[0].base.records[0].amount,1000);
+ assert.equal(s.backups[0].local.records[0].amount,1800);assert.equal(s.writes.length,0);
+ assert.equal(vm.runInContext('conflict',ctx),true);assert.equal(node('syncConflict').open,true);
+});
+
+test('compact pending journal retains a null baseline for legacy recovery',()=>{
+ const first=setup();pending(first.ctx,reg([row('legacy')]));first.ctx.remember();
+ const second=setup(undefined,{storage:first.storage});second.ctx.recoverJournal();
+ assert.equal(second.ctx.data.records[0].id,'legacy');
+ assert.equal(vm.runInContext('baseline',second.ctx),null);
+});
+
+test('sign-in initializes successfully with a full legacy clean journal and preserves account settings',async()=>{
+ const remote={...reg([row('a')]),bankImports:[{previewRows:[{description:'x'.repeat(12000)}]}]};
+ const storage=new Map(),key='steuerraum-cloud-test-journal-private%2Ffolder';
+ storage.set('steuerraum-cloud-test','private/folder');
+ storage.set('steuerraum-v1',JSON.stringify(remote));
+ storage.set(key,JSON.stringify({version:2,path:'private/folder',pending:false,base:remote,local:remote}));
+ const s=server(remote),{ctx,node}=setup(s.fetch,{storage,quota:30000,persistToStorage:true});
+ ctx.data=remote;await ctx.init();
+ assert.match(node('cloudIdentity').textContent,/Ви увійшли/);
+ assert.equal(node('storage').textContent,'✓ Синхронізовано з OneDrive');
+ assert.equal(storage.get('steuerraum-cloud-test'),'private/folder');
+ assert.equal(storage.has(key),false);assert.equal(s.writes.length,0);
+});
+
+test('failed journal compaction preserves the entire existing pending journal',()=>{
+ const base=reg([row('a')]),local=reg([row('a',1800)]),storage=new Map();
+ const key='steuerraum-cloud-test-journal-private%2Ffolder',raw=JSON.stringify({version:2,path:'private/folder',pending:true,base,local});
+ storage.set(key,raw);const {ctx}=setup(undefined,{storage});
+ ctx.localStorage.setItem=()=>{const error=Error('quota');error.name='QuotaExceededError';throw error;};
+ assert.throws(()=>ctx.recoverJournal(),/сховище браузера/);
+ assert.equal(storage.get(key),raw);assert.equal(ctx.data.records.length,0);
+});
+
+test('unavailable cache is reported as local storage, without sign-in error, retry storm or cloud writes',async()=>{
+ const s=server(reg([row('remote')])),{ctx,node,timers}=setup(s.fetch,{quota:1,persistToStorage:true});
+ ctx.data=reg([row('local')]);await ctx.loadCloud();
+ assert.equal(ctx.data.records[0].id,'local');assert.equal(s.writes.length,0);
+ assert.match(node('storage').textContent,/сховище браузера/);
+ assert.doesNotMatch(node('storage').textContent,/OneDrive|вхід/);
+ assert.doesNotMatch(node('cloudAlert').textContent,/Ваші зміни збережені/);
+ assert.equal(timers.some(t=>t.ms>=5000),false);
+});
 function expireCloudRequest(timers){const timer=timers.find(t=>t.ms===30000);assert.ok(timer,'a bounded request must be pending');timer.fn();}
 
 test('stalled Graph fetch aborts, releases refresh and ignores a late response after retry',async()=>{
@@ -118,7 +205,7 @@ test('Graph requests use authenticated fixed origin',async()=>{let call;const {c
 test('stale pending flag clears automatically when local data equals OneDrive',async()=>{const data=reg([row('a')]),s=server(data),{ctx,storage}=setup(s.fetch);pending(ctx,data);storage.set('steuerraum-cloud-test-dirty','1');await ctx.loadCloud();assert.equal(vm.runInContext('dirty',ctx),false);assert.equal(storage.has('steuerraum-cloud-test-dirty'),false);assert.equal(s.writes.length,0);assert.equal(s.backups.length,0);});
 test('legacy differing versions get automatic cloud backup and concrete conflict',async()=>{const remote=reg([row('a',2000)]),s=server(remote),{ctx,node}=setup(s.fetch);pending(ctx,reg([row('a',1500)]));await ctx.saveCloud();assert.equal(s.backups.length,1);assert.equal(s.backups[0].local.records[0].amount,1500);assert.equal(s.backups[0].remote.records[0].amount,2000);assert.equal(s.writes.length,0);assert.equal(ctx.data.records[0].amount,1500);assert.equal(vm.runInContext('conflict',ctx),true);assert.equal(node('syncConflict').open,true);assert.match(node('syncConflicts').innerHTML,/1500/);assert.doesNotMatch(node('cloudStatus').textContent,/JSON/);});
 test('automatic recovery preserves cloud additions alongside unrelated local edits',async()=>{const base=reg([row('a')]),local=clone(base),remote=clone(base);local.records[0].amount=1500;remote.records.push(row('b'));const s=server(remote),{ctx}=setup(s.fetch);pending(ctx,local,base);await ctx.saveCloud();assert.equal(s.backups.length,1);assert.equal(s.writes.length,1);assert.equal(s.remote.records.length,2);assert.equal(s.remote.records[0].amount,1500);assert.equal(vm.runInContext('dirty',ctx),false);assert.equal(s.calls.find(c=>c.options.method==='PUT'&&c.url.endsWith('/items/file/content')).options.headers['If-Match'],'v1');});
-test('confirmed save persists merge baseline and clears pending journal',async()=>{const base=reg([row('a')]),local=reg([row('a',1700)]),s=server(base),{ctx,storage}=setup(s.fetch);pending(ctx,local,base);await ctx.saveCloud();const journal=JSON.parse(storage.get(vm.runInContext('journalKey()',ctx)));assert.equal(journal.pending,false);assert.equal(journal.base.records[0].amount,1700);assert.equal(journal.local.records[0].amount,1700);assert.equal(vm.runInContext('dirty',ctx),false);});
+test('confirmed save keeps the baseline in memory and removes the redundant clean journal',async()=>{const base=reg([row('a')]),local=reg([row('a',1700)]),s=server(base),{ctx,storage}=setup(s.fetch);pending(ctx,local,base);await ctx.saveCloud();assert.equal(storage.has(vm.runInContext('journalKey()',ctx)),false);assert.equal(storage.has('steuerraum-cloud-test-dirty'),false);assert.equal(vm.runInContext('baseData().records[0].amount',ctx),1700);assert.equal(vm.runInContext('dirty',ctx),false);});
 test('pending journal restores data and baseline after restart',()=>{const {ctx,storage}=setup();const key=vm.runInContext('journalKey()',ctx);storage.set(key,JSON.stringify({version:2,path:'private/folder',pending:true,base:reg([row('a')]),local:reg([row('a',1500)])}));ctx.recoverJournal();assert.equal(ctx.data.records[0].amount,1500);assert.equal(vm.runInContext('baseData().records[0].amount',ctx),1000);assert.equal(vm.runInContext('recoveryPending',ctx),true);});
 test('network failure preserves pending changes and schedules automatic retry',async()=>{const {ctx,node,timers}=setup(async()=>{throw Error('offline');});pending(ctx,reg([row('a')]));await ctx.saveCloud();assert.equal(ctx.data.records[0].id,'a');assert.equal(vm.runInContext('dirty',ctx),true);assert.ok(timers.some(t=>t.ms>=5000));assert.equal(node('cloudAlert').hidden,false);assert.doesNotMatch(node('storage').className,/isConnected/);});
 test('failed recovery backup prevents any register replacement or upload',async()=>{const s=server(reg([row('a',2000)]));s.failBackup=true;const {ctx}=setup(s.fetch);pending(ctx,reg([row('a',1500)]));await ctx.saveCloud();assert.equal(s.writes.length,0);assert.equal(ctx.data.records[0].amount,1500);assert.equal(vm.runInContext('conflict',ctx),false);});
