@@ -32,6 +32,7 @@ jobs:
           node --check features.js
           node --check tax-estimate.js
           node --check obligation-planning.js
+          node --check recurring-payments.js
           node --check bank-parser.js
           node --check accountant-report.js
           node --check accountant-entry.js
@@ -40,9 +41,10 @@ jobs:
       - name: Build public application
         run: |
           mkdir _site
-          cp index.html style.css app.js features.js tax-estimate.js obligation-planning.js bank-parser.js icon.svg icon-32.png icon-180.png icon-192.png icon-512.png manifest.webmanifest .nojekyll _site/
+          cp index.html style.css app.js features.js tax-estimate.js obligation-planning.js bank-parser.js recurring-payments.js icon.svg icon-32.png icon-180.png icon-192.png icon-512.png manifest.webmanifest .nojekyll _site/
           npx --no-install esbuild cloud-entry.js --bundle --format=iife --target=es2022 --minify --outfile=_site/cloud.js
           npx --no-install esbuild accountant-entry.js --bundle --platform=browser --format=iife --target=es2022 --minify --outfile=_site/accountant-export.js
+          node scripts/verify-site.cjs _site
       - uses: actions/upload-pages-artifact@v3
         with:
           name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}

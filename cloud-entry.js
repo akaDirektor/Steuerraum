@@ -583,7 +583,7 @@ async function archiveExpenseReceipts(root,documents,inboxId,guard){
   for(const doc of documents){
     if(!needsMove(doc))continue;
     guard();
-    const month=doc.date.slice(0,7),kind=doc.ledger==='income'?'Інвойси':'Рахунки',key=kind+'|'+month;
+    const month=doc.date.slice(0,7),kind=doc.unassigned===true?'Документи без операції':doc.ledger==='income'?'Інвойси':'Рахунки',key=kind+'|'+month;
     if(!months.has(key)){
       const year=await invoiceChildFolder(parent.id,month.slice(0,4));
       const receipts=await invoiceChildFolder(year.id,kind);
@@ -639,19 +639,19 @@ async function syncExpenseReceiptQueue(manual=false){
     }
     const archiveOnly=[];
     for(const doc of queue.archiveOnly||[]){
-      try{guard();if(SteuerraumFeatures.closedYear(remote,doc.date.slice(0,4)))throw Error('Рік закритий');const known=(remote.archivedInboxDocuments||[]).some(d=>d.id===doc.itemId&&d.sourceHash==='quickxor:'+doc.hash);archiveOnly.push({...await readReceiptDocument(doc,inbox.id,!known),ledger:'expense'});}catch(error){problems++;console.warn('Steuerraum: не вдалося перевірити документ архіву.',error.message);}
+      try{guard();if(SteuerraumFeatures.closedYear(remote,doc.date.slice(0,4)))throw Error('Рік закритий');const known=(remote.archivedInboxDocuments||[]).some(d=>d.id===doc.itemId&&d.sourceHash==='quickxor:'+doc.hash);archiveOnly.push({...await readReceiptDocument(doc,inbox.id,!known),ledger:'expense',unassigned:true});}catch(error){problems++;console.warn('Steuerraum: не вдалося перевірити документ архіву.',error.message);}
     }
     const at=new Date().toISOString();
     let next=ready.reduce((register,group)=>appendExpenseReceiptGroup(register,group,at),remote);
     if(queue.review?.length){
       const log=new Map((next.inboxProcessingLog||[]).map(entry=>[entry.id,entry]));
       for(const entry of queue.review){
-        if(typeof entry.id!=='string'||typeof entry.fileName!=='string'||typeof entry.message!=='string')throw Error('Некоректний запис перевірки');
+        if(typeof entry.id!=='string'||typeof entry.fileName!=='string'||typeof entry.message!=='string'||entry.status!==undefined&&!['needs_review','duplicate'].includes(entry.status)||entry.ledger!==undefined&&!['expense','income','insurance','tax'].includes(entry.ledger)||entry.recordId!=null&&typeof entry.recordId!=='string')throw Error('Некоректний запис перевірки');
         const url=new URL(entry.documentUrl);
         if(url.protocol!=='https:'||!url.hostname.endsWith('.sharepoint.com'))throw Error('Некоректне посилання для перевірки');
         if(!log.has(entry.id))log.set(entry.id,{id:entry.id,fileName:entry.fileName,message:entry.message,
-          sourcePackageId:entry.id,sourceHash:entry.sourceHash||'',documentUrl:url.href,status:'needs_review',
-          processedAt:at,ledger:'income',recordId:null});
+          sourcePackageId:entry.id,sourceHash:entry.sourceHash||'',documentUrl:url.href,status:entry.status||'needs_review',
+          processedAt:at,ledger:entry.ledger||'income',recordId:entry.recordId||null});
       }
       next={...next,inboxProcessingLog:[...log.values()]};
     }
@@ -693,7 +693,7 @@ async function syncExpenseReceiptQueue(manual=false){
     if(ready.length===queue.groups.length&&verifiedArchives.length===(queue.archiveOnly||[]).length)completedExpenseReceiptVersion=queueVersion;
     void refreshInboxAudit();
     const additionalReview=(queue.review||[]).filter(entry=>!queue.groups.some(group=>group.logId===entry.id)&&
-      !verified.inboxProcessingLog?.some(log=>log.id===entry.id&&log.status==='attached')).length;
+      !verified.inboxProcessingLog?.some(log=>log.id===entry.id&&['attached','duplicate'].includes(log.status))).length;
     return {attached:documents.length,archived:verifiedArchives.length,review:problems+additionalReview};
   }catch(error){
     if(manual)throw error;
