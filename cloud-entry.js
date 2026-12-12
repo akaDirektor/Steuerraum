@@ -781,7 +781,10 @@ async function syncBankPreviewQueue(manual=false){
   }
   bankPreviewRunning=true;
   const scope=cloudScope(),root=cloudRootPath();
-  const guard=()=>{if(scope!==cloudScope()||needsReauth||conflict||dirty||busy)throw Error('Підключення або локальні дані змінилися. Повтори перевірку.');};
+  const guard=()=>{
+    if(scope!==cloudScope()||needsReauth||conflict)throw Error('Підключення змінилося. Повтори перевірку.');
+    if(dirty||busy){const error=Error('Локальні дані зберігаються. Повтори перевірку після синхронізації.');error.bankPreviewDeferred=true;throw error;}
+  };
   try{
     let meta;try{meta=await(await graph(root+'/'+bankPreviewQueueFile)).json();}
     catch(error){if(error.status===404)return {prepared:0};throw error;}
@@ -789,13 +792,14 @@ async function syncBankPreviewQueue(manual=false){
     if(url.protocol!=='https:'||!meta.eTag||meta.size>2*1024*1024)throw Error('Некоректна черга виписок');
     const queue=await(await cloudJsonResponse(url.href,{cache:'no-store',credentials:'omit'})).json();
     if(queue?.version!==1||!Array.isArray(queue.proposals)||queue.proposals.length>20)throw Error('Некоректна черга виписок');
-    const {item,remote}=await readRemote();guard();
+    const {item,remote}=await readRemote();
     const seen=new Set(),pending=[];
     for(const proposal of queue.proposals){
       const id=proposal.entry?.id;
       if(seen.has(id))throw Error('Повторна заявка виписки');seen.add(id);
       // Any existing ID belongs to the owner, including cancelled drafts and edited allocation.
       if((remote.bankImports||[]).some(e=>e.id===id))continue;
+      guard();
       const entry=checkedBankPreview(remote,proposal);
       const file=await(await graph('/me/drive/items/'+encodeURIComponent(entry.sourceFileItemId)+'?$select=id,name,size,file,webUrl,parentReference,sharepointIds')).json();
       guard();
@@ -824,6 +828,7 @@ async function syncBankPreviewQueue(manual=false){
     return {prepared:pending.length};
   }catch(error){
     if(manual)throw error;
+    if(error.bankPreviewDeferred)return {prepared:0};
     if(typeof message==='function')message('Не вдалося підготувати розподіл виписки: '+error.message,true);
     return {prepared:0};
   }finally{bankPreviewRunning=false;}

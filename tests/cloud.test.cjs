@@ -614,3 +614,22 @@ test('a compact pending journal never overwrites itself if its cache is missing'
  assert.throws(()=>second.ctx.recoverJournal(),/Не знайдено локальний реєстр/);
  assert.equal(first.storage.get(key),journal);
 });
+
+
+test('unchanged prepared bank queue stays quiet when owner edits during its background read',async()=>{
+ const queue=bankPreviewFixture(),original={...reg([]),bankImports:[queue.proposals[0].entry]},s=bankPreviewServer(original,queue);
+ let ctx;const messages=[];const fallback=s.fetch;
+ const env=setup(async(url,options)=>{const response=await fallback(url,options);if(url.startsWith('https://download.example/'))vm.runInContext('dirty=true',ctx);return response;});
+ ctx=env.ctx;ctx.message=text=>messages.push(text);
+ assert.equal((await ctx.syncBankPreviewQueue()).prepared,0);assert.equal(s.writes.length,0);assert.deepEqual(messages,[]);
+});
+test('new bank preview defers quietly during owner save and still blocks manual or unsafe writes',async()=>{
+ for(const manual of [false,true]){
+  const s=bankPreviewServer(reg([]),bankPreviewFixture());let ctx;const messages=[],fallback=s.fetch;
+  const env=setup(async(url,options)=>{const response=await fallback(url,options);if(url.startsWith('https://download.example/'))vm.runInContext('dirty=true',ctx);return response;});
+  ctx=env.ctx;ctx.message=text=>messages.push(text);
+  if(manual)await assert.rejects(ctx.syncBankPreviewQueue(true),/Локальні дані зберігаються/);
+  else assert.equal((await ctx.syncBankPreviewQueue()).prepared,0);
+  assert.equal(s.writes.length,0);assert.deepEqual(messages,[]);
+ }
+});
