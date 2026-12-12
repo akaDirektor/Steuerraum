@@ -633,3 +633,18 @@ test('new bank preview defers quietly during owner save and still blocks manual 
   assert.equal(s.writes.length,0);assert.deepEqual(messages,[]);
  }
 });
+
+
+test('different documented ticket numbers allow genuine repeated fares while uncertain bank matches remain blocked',()=>{
+ const {ctx}=setup();
+ const group=(id,number,date)=>({documents:[{itemId:id,name:id+'.pdf',size:10,hash:id,date}],targets:[{id:'invoice-'+id,date,amount:690,company:'Example Transit'}],createInvoice:{authorizedByOwner:true,authorizedAt:'2026-12-12T08:00:00Z',invoiceNumber:number,invoiceDate:'2026-12-12',currency:'EUR',category:'Reisekosten',description:'Documented business ticket'}});
+ const first=group('ticket-one','001','2026-01-17'),second=group('ticket-two','002','2026-01-19');
+ const existing=ctx.authorizedInvoiceRecord(first),before=reg([existing]);
+ assert.equal(existing.date,'2026-01-17');assert.equal(existing.invoiceDate,'2026-12-12');
+ assert.ok(ctx.invoiceCreationCandidate(before,second));
+ assert.equal(ctx.invoiceCreationCandidate(before,{...second,createInvoice:{...second.createInvoice,invoiceNumber:'001'}}),null);
+ const bank={...existing,id:'bank-existing',invoiceNumber:undefined,invoiceSourceItemId:undefined};
+ assert.equal(ctx.invoiceCreationCandidate(reg([bank]),second),null);
+ assert.equal(before.records.length,1);assert.equal(before.records[0].invoiceNumber,'001');
+ assert.throws(()=>ctx.authorizedInvoiceRecord({...second,createInvoice:{...second.createInvoice,invoiceDate:'2026-02-31'}}));
+});

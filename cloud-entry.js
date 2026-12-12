@@ -504,8 +504,9 @@ function authorizedInvoiceRecord(group){
 const entry=group.createInvoice;if(!entry)return null;
 if(group.ledger==='income'||group.documents.length!==1||group.targets.length!==1||entry.authorizedByOwner!==true||!Number.isFinite(Date.parse(entry.authorizedAt))||typeof entry.invoiceNumber!=='string'||!entry.invoiceNumber||typeof entry.category!=='string'||!entry.category||typeof entry.description!=='string'||!entry.description.trim()||entry.currency!=='EUR')throw Error('Немає явного дозволу власника на витрату за інвойсом');
 const doc=group.documents[0],target=group.targets[0];
+if(entry.invoiceDate!==undefined&&(!/^20\d{2}-\d{2}-\d{2}$/.test(entry.invoiceDate)||new Date(entry.invoiceDate+'T12:00:00Z').toISOString().slice(0,10)!==entry.invoiceDate))throw Error('Некоректна дата рахунка');
 if(target.id!=='invoice-'+doc.itemId||target.date!==doc.date||target.amount<=0||target.date.startsWith('2025-')||typeof target.company!=='string'||!target.company.trim())throw Error('Некоректна витрата за інвойсом');
-return {id:target.id,date:target.date,amount:target.amount,company:target.company,description:entry.description,category:entry.category,type:'Digital',flag:false,travelIncluded:false,links:[],invoiceNumber:entry.invoiceNumber,invoiceSourceItemId:doc.itemId,recognitionBasis:'invoice'};
+return {id:target.id,date:target.date,amount:target.amount,company:target.company,description:entry.description,category:entry.category,type:'Digital',flag:false,travelIncluded:false,links:[],invoiceNumber:entry.invoiceNumber,invoiceSourceItemId:doc.itemId,recognitionBasis:'invoice',...(entry.invoiceDate?{invoiceDate:entry.invoiceDate}:{})};
 }
 function invoiceCreationCandidate(register,group){
 const entry=authorizedInvoiceRecord(group);if(!entry)return null;
@@ -513,7 +514,7 @@ if(SteuerraumFeatures.closedYear(register,entry.date.slice(0,4)))return null;
 const norm=value=>String(value||'').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 const existing=register.records.find(r=>r.id===entry.id);
 if(existing)return existing.invoiceSourceItemId===entry.invoiceSourceItemId?existing:null;
-if(register.records.some(r=>r.invoiceSourceItemId===entry.invoiceSourceItemId||r.invoiceNumber===entry.invoiceNumber&&norm(r.company)===norm(entry.company)||matchingReceiptLink(r,group.documents[0])||r.amount===entry.amount&&r.date.slice(0,7)===entry.date.slice(0,7)&&(norm(r.company)===norm(entry.company)||r.category===entry.category)))return null;
+if(register.records.some(r=>r.invoiceSourceItemId===entry.invoiceSourceItemId||r.invoiceNumber===entry.invoiceNumber&&norm(r.company)===norm(entry.company)||matchingReceiptLink(r,group.documents[0])||r.amount===entry.amount&&r.date.slice(0,7)===entry.date.slice(0,7)&&!(r.invoiceSourceItemId&&r.invoiceNumber&&r.invoiceNumber!==entry.invoiceNumber)&&(norm(r.company)===norm(entry.company)||r.category===entry.category)))return null;
 return entry;
 }
 function appendArchivedInboxDocuments(register,documents,at){
