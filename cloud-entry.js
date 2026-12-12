@@ -102,9 +102,16 @@ function localStorageFailure(){
   const error=Error('Не вдалося зберегти локальну копію: сховище браузера заповнене або недоступне. Не очищайте дані браузера; збережіть резервну копію через «Ще».');
   error.localStorageFailure=true;return error;
 }
+function recoveryLocalStamp(local){
+  const value=stable(local);let a=2166136261,b=2246822519;
+  for(let i=0;i<value.length;i++){const code=value.charCodeAt(i);a=Math.imul(a^code,16777619);b=Math.imul(b^code,3266489917);}
+  return value.length+':'+(a>>>0).toString(16)+':'+(b>>>0).toString(16);
+}
 function pendingJournal(local,base){
-  return {version:3,path:configuredPath,baseDelta:base===null?null:recoveryDelta(local,base),
-    local,pending:true,fileId:cloudFile,etag,updatedAt:new Date().toISOString()};
+  // The full local snapshot already lives in steuerraum-v1. Keep only the
+  // reverse delta and its identity here; duplicating it exhausts Safari quota.
+  return {version:4,path:configuredPath,baseDelta:base===null?null:recoveryDelta(local,base),
+    localStamp:recoveryLocalStamp(local),pending:true,fileId:cloudFile,etag,updatedAt:new Date().toISOString()};
 }
 function releaseCleanJournal(){
   if(!cloudAccount||!configuredPath)return;
@@ -135,13 +142,32 @@ function recoverJournal(){
       const journal=JSON.parse(raw);
       if(journal.path!==configuredPath)throw Error('Не вдалося визначити папку локальних змін.');
       if(journal.pending){
-        const local=validate(journal.local);
-        const savedBase=journal.version===3?
-          (journal.baseDelta===null?null:validate(restoreRecoveryBase(local,journal.baseDelta))):
-          (journal.base?validate(journal.base):null);
-        // Atomic replacement retains the pending local copy while freeing the old full baseline.
-        if(journal.version===2)localStorage.setItem(journalKey(),JSON.stringify(pendingJournal(local,savedBase)));
+        let local,savedBase;
+        if(journal.version===4){
+          const cached=localStorage.getItem('steuerraum-v1');
+          if(cached===null)throw Error('Не знайдено локальний реєстр для журналу відновлення. Журнал залишено без змін.');
+          local=validate(JSON.parse(cached));
+          // A newer cache may survive a failed journal update. Never replace
+          // it with stale data or reconstruct a baseline from the wrong copy.
+          savedBase=recoveryLocalStamp(local)===journal.localStamp&&journal.baseDelta!==null?
+            validate(restoreRecoveryBase(local,journal.baseDelta)):null;
+        }else{
+          local=validate(journal.local);
+          savedBase=journal.version===3?
+            (journal.baseDelta===null?null:validate(restoreRecoveryBase(local,journal.baseDelta))):
+            (journal.base?validate(journal.base):null);
+          const cached=localStorage.getItem('steuerraum-v1');
+          let sameCache=false;try{sameCache=cached!==null&&stable(validate(JSON.parse(cached)))===stable(local);}catch{}
+          if(sameCache)localStorage.setItem(journalKey(),JSON.stringify(pendingJournal(local,savedBase)));
+          else if(journal.version===2){
+            // Retain a complete pending copy until the cache write succeeds.
+            localStorage.setItem(journalKey(),JSON.stringify({version:3,path:configuredPath,
+              baseDelta:savedBase===null?null:recoveryDelta(local,savedBase),local,pending:true,
+              fileId:cloudFile,etag,updatedAt:new Date().toISOString()}));
+          }
+        }
         if(!originalPersist(local,{fromCloud:true}))throw localStorageFailure();
+        localStorage.setItem(journalKey(),JSON.stringify(pendingJournal(local,savedBase)));
         baseline=savedBase===null?null:JSON.stringify(savedBase);dirty=true;recoveryPending=true;return;
       }
       releaseCleanJournal();

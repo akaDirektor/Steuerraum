@@ -19,7 +19,7 @@ function setup(fetchImpl,options={}){
  location:{origin:'https://example.org',pathname:'/Steuerraum/'},document:{getElementById:node,querySelectorAll:()=>[]},
  localStorage:{getItem:k=>storage.get(k)||null,setItem:writeStorage,removeItem:k=>storage.delete(k)},
  window:{addEventListener:(event,fn)=>events[event]=fn},fetch:fetchImpl,confirm:()=>false,prompt:()=>null,
- data:reg([]),year:'2024',validate:x=>x,money:n=>String(n),render:()=>{},
+ data:storage.has('steuerraum-v1')?JSON.parse(storage.get('steuerraum-v1')):reg([]),year:'2024',validate:x=>x,money:n=>String(n),render:()=>{},
  persist(next){try{if(options.persistToStorage)writeStorage('steuerraum-v1',JSON.stringify(next));ctx.data=next;return true;}catch{return false;}}
  });
  vm.runInContext(fs.readFileSync('sync-core.js','utf8').replace(/^export /gm,''),ctx);
@@ -48,7 +48,7 @@ function server(remote){
  return response({id:'file',eTag:state.etag,size:100,'@microsoft.graph.downloadUrl':'https://download.example/register'});
  };return state;
 }
-function pending(ctx,local,base=null){ctx.local=clone(local);ctx.base=base===null?null:clone(base);vm.runInContext("data=local;baseline=base?JSON.stringify(base):null;dirty=true;cloudFile='file';etag='v1';",ctx);}
+function pending(ctx,local,base=null){ctx.localStorage.setItem('steuerraum-v1',JSON.stringify(local));ctx.local=clone(local);ctx.base=base===null?null:clone(base);vm.runInContext("data=local;baseline=base?JSON.stringify(base):null;dirty=true;cloudFile='file';etag='v1';",ctx);}
 const flush=()=>new Promise(setImmediate);
 
 function bankPreviewFixture(){
@@ -158,7 +158,7 @@ test('legacy pending journal compacts atomically before restoring cache under a 
  const {ctx}=setup(undefined,{storage,quota:30000,persistToStorage:true});
  ctx.recoverJournal();
  assert.equal(ctx.data.records[0].amount,1800);assert.equal(vm.runInContext('baseData().records[0].amount',ctx),1000);
- assert.equal(JSON.parse(storage.get(key)).version,3);assert.ok(storage.get(key).length<14000);
+ assert.equal(JSON.parse(storage.get(key)).version,4);assert.ok(storage.get(key).length<14000);
  assert.equal(storage.get('other-account-pending'),'untouched');
  const restarted=setup(undefined,{storage,quota:30000,persistToStorage:true});
  restarted.ctx.recoverJournal();
@@ -557,4 +557,60 @@ const doc={itemId:'new-invoice',name:'invoice.pdf',size:42,hash:'one',date:'2026
 const {ctx}=setup(async()=>({ok:true,status:200,json:async()=>clone(queue)}));ctx.data=clone(original);ctx.readRemote=async()=>({item:{id:'file',eTag:'reg-v1'},remote:clone(remote)});ctx.backupRecovery=async()=>{backups++;if(failure==='backup')throw Error('Backup failed');};ctx.syncCloud=async()=>{ctx.data=clone(remote);};ctx.readReceiptDocument=async value=>({...value,url:'https://tenant.sharepoint.com/private/'+value.itemId+'.pdf',parentId:'inbox',eTag:'doc-v1'});ctx.archiveExpenseReceipts=async(root,docs)=>{assert.equal(remote.records.length,2);assert.equal(remote.records[1].links.length,1);assert.equal(remote.archivedInboxDocuments.length,1);assert.equal(docs.length,2);archived++;};ctx.graph=async(path,options={})=>{const json=value=>({json:async()=>clone(value)});if(path.endsWith('/expense-receipt-attachments.json'))return json({eTag:'queue-v1',size:100,'@microsoft.graph.downloadUrl':'https://queue.example/file'});if(path.endsWith('/expense-receipt-attachments.json?$select=eTag'))return json({eTag:'queue-v1'});if(path.endsWith('/INBOX?$select=id'))return json({id:'inbox'});if(path==='/me/drive/items/file/content'&&options.method==='PUT'){assert.equal(backups,1);assert.equal(options.headers['If-Match'],'reg-v1');if(failure==='write')throw Error('Write failed');remote=JSON.parse(options.body);writes++;return json({eTag:'reg-v2'});}throw Error('Unexpected request '+path);};
 if(failure){await assert.rejects(()=>ctx.syncExpenseReceiptQueue(true));assert.equal(archived,0);assert.deepEqual(remote,original);}else{const result=await ctx.syncExpenseReceiptQueue(true);assert.equal(result.attached,1);assert.equal(result.archived,1);assert.equal(writes,1);assert.equal(archived,1);assert.deepEqual(remote.records[0],original.records[0]);}
 }
+});
+
+
+test('pending journal uses one full cache and restores edits within a single-copy quota',()=>{
+ const base={...reg([row('a')]),bankImports:[{previewRows:[{description:'x'.repeat(24000)}]}]};
+ const local=clone(base);local.records[0].amount=1800;
+ const first=setup(undefined,{quota:30000,persistToStorage:true});
+ pending(first.ctx,local,base);first.ctx.remember();
+ const key=vm.runInContext('journalKey()',first.ctx),journal=JSON.parse(first.storage.get(key));
+ assert.equal(journal.version,4);assert.equal(journal.local,undefined);
+ assert.ok(first.storage.get(key).length<1200);
+ const second=setup(undefined,{storage:first.storage,quota:30000,persistToStorage:true});second.ctx.recoverJournal();
+ assert.equal(second.ctx.data.records[0].amount,1800);
+ assert.equal(vm.runInContext('baseData().records[0].amount',second.ctx),1000);
+});
+test('v3 pending journal with matching cache compacts before quota-limited cache write',()=>{
+ const base={...reg([row('a')]),bankImports:[{previewRows:[{description:'x'.repeat(24000)}]}]},local=clone(base);
+ local.records[0].amount=1800;
+ const key='steuerraum-cloud-test-journal-private%2Ffolder',storage=new Map();
+ storage.set('steuerraum-v1',JSON.stringify(local));
+ storage.set(key,JSON.stringify({version:3,path:'private/folder',pending:true,local,baseDelta:[{path:['records','0','amount'],value:1000}]}));
+ storage.set('unrelated','preserve');
+ const {ctx}=setup(undefined,{storage,quota:30000,persistToStorage:true});ctx.recoverJournal();
+ assert.equal(ctx.data.records[0].amount,1800);assert.equal(JSON.parse(storage.get(key)).version,4);
+ assert.equal(storage.get('unrelated'),'preserve');assert.ok(storage.get(key).length<1200);
+});
+test('newer cache survives a stale compact journal and requires a cautious merge',async()=>{
+ const base=reg([row('a')]),local=reg([row('a',1800)]),first=setup();
+ pending(first.ctx,local,base);first.ctx.remember();
+ const newer=reg([row('a',2200),row('new-note')]);
+ first.storage.set('steuerraum-v1',JSON.stringify(newer));
+ const s=server(base),second=setup(s.fetch,{storage:first.storage,persistToStorage:true});
+ second.ctx.recoverJournal();assert.equal(second.ctx.data.records[0].amount,2200);
+ assert.equal(vm.runInContext('baseline',second.ctx),null);
+ await second.ctx.loadCloud();assert.equal(s.writes.length,0);assert.equal(s.backups.length,1);
+ assert.equal(s.backups[0].local.records[0].amount,2200);assert.equal(s.backups[0].local.records[1].id,'new-note');
+ assert.equal(vm.runInContext('conflict',second.ctx),true);
+});
+
+test('quota-limited pending change reaches OneDrive and survives a reload without duplicate copies',async()=>{
+ const base={...reg([row('a')]),bankImports:[{previewRows:[{description:'x'.repeat(24000)}]}]};
+ const local=clone(base);local.records.push(row('new-one'),row('new-two'));local.records[0].description='Owner note';
+ const s=server(base),first=setup(s.fetch,{quota:30000,persistToStorage:true});
+ pending(first.ctx,local,base);first.ctx.remember();await first.ctx.loadCloud();
+ assert.equal(s.writes.length,1);assert.equal(s.remote.records.length,3);assert.equal(s.remote.records[0].description,'Owner note');
+ const second=setup(s.fetch,{storage:first.storage,quota:30000,persistToStorage:true});
+ second.ctx.recoverJournal();await second.ctx.loadCloud();
+ assert.equal(second.ctx.data.records.length,3);assert.equal(s.writes.length,1);
+ assert.equal(second.node('storage').textContent,'✓ Синхронізовано з OneDrive');
+});
+test('a compact pending journal never overwrites itself if its cache is missing',()=>{
+ const first=setup();pending(first.ctx,reg([row('a',1800)]),reg([row('a')]));first.ctx.remember();
+ const key=vm.runInContext('journalKey()',first.ctx),journal=first.storage.get(key);first.storage.delete('steuerraum-v1');
+ const second=setup(undefined,{storage:first.storage});
+ assert.throws(()=>second.ctx.recoverJournal(),/Не знайдено локальний реєстр/);
+ assert.equal(first.storage.get(key),journal);
 });
