@@ -1,5 +1,7 @@
 # Investments
 
+The dashboard derives two section subtotals without changing the annual report or accountant export schema. KAP contains non-fund capital income after permitted current-year loss offsets; excess stock losses do not reduce dividends. KAP-INV aggregates distributions, fund disposals after previously taxed deemed distributions, and deemed distributions received in the selected year, all before partial exemption. The general saver allowance is not applied. Prior-year loss baskets and cross-section netting are disclosed separately, rather than arbitrarily assigned to either headline. Missing components or unresolved income classification make the complete amount unknown; a clearly labelled known portion remains visible. Each headline opens its actual component rows, formulas, permitted deductions, exclusions and source references.
+
 Private investment accounting is an independent dataset; no investment operation is inserted into the business ledger. The existing MSAL session supplies a transport pinned to its account and privately configured location. The module derives a sibling Investments folder; no owner's folder path or residency date is in public source.
 
 ## Data and synchronization
