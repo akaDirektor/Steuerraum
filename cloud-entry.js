@@ -836,4 +836,15 @@ async function syncBankPreviewQueue(manual=false){
 }
 window.applySteuerraumInboxReceipts=async()=>{const preview=await syncBankPreviewQueue(true);const receipts=await syncExpenseReceiptQueue(true);return {...receipts,prepared:preview.prepared};};
 if(typeof setInterval==='function')setInterval(()=>{void refreshMissingExpenseDocuments();void syncBankPreviewQueue();void syncExpenseReceiptQueue();},missingExpenseRefreshMs);
+// Reuse the established session, while pinning each transport to its original
+// account and private root. Investments never writes the Gewerbe register.
+window.getSteuerraumInvestmentsTransport=()=>{
+ if(!cloudAccount||!configuredPath||!authReady||needsReauth)return null;
+ const context=cloudAccount.homeAccountId+'|'+configuredPath;
+ return {context,rootParts:[...pathParts(configuredPath).slice(0,-1),'Investments'],graph:async(path,options)=>{
+  if(!cloudAccount||context!==cloudAccount.homeAccountId+'|'+configuredPath||needsReauth)throw Error('Акаунт або приватна папка змінилися. Повторно відкрийте Investments.');
+  return graph(path,options);
+ }};
+};
 init();
+

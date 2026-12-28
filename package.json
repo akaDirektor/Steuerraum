@@ -4,9 +4,14 @@
   "type": "module",
   "dependencies": {
     "@azure/msal-browser": "4.28.1",
-    "exceljs": "4.4.0"
+    "decimal.js": "10.6.0",
+    "exceljs": "4.4.0",
+    "fflate": "0.8.2",
+    "pdfmake": "0.2.20"
   },
   "devDependencies": {
-    "esbuild": "0.25.12"
+    "esbuild": "0.25.12",
+    "fake-indexeddb": "6.0.0",
+    "linkedom": "0.18.12"
   }
 }
