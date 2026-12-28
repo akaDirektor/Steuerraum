@@ -9,3 +9,8 @@ After sign-in, configure your OneDrive folder containing register-2025.json. The
 The app must be registered with an SPA redirect URI matching the Pages URL including trailing slash. Tenant policy can require administrator consent. Real Microsoft sign-in must be verified by the owner.
 
 Build: npm install; node --test tests/cloud.test.cjs; npx esbuild cloud-entry.js --bundle --format=iife --target=es2022 --outfile=_site/cloud.js. GitHub Actions builds, tests, and publishes.
+
+Investments uses an independent private OneDrive dataset, with sourced Activity Statement imports, decimal FIFO calculations, explicit tax-review gates and portable offline ZIP backups. See [module architecture](docs/investments.md) and [independent numerical review cases](docs/investments-independent-review.uk.md). Personal residency settings and brokerage sources remain private.
+
+Run the complete suite with `node --test tests/*.test.cjs tests/investments/*.test.mjs`. Build the lazy module with `npx esbuild investments-entry.js --bundle --platform=browser --format=iife --target=es2022 --minify --outfile=_site/investments.js`.
+
