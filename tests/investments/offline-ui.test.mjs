@@ -1,0 +1,22 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {parseHTML} from 'linkedom';
+import 'fake-indexeddb/auto';
+import {dataset} from './fixture.mjs';
+import {createCache} from '../../investments/cloud.js';
+test('An offline pending ledger and its original files survive reopening without a Microsoft session',async()=>{
+ const {data,sources}=await dataset([['2025',{trades:[{date:'2025-01-02',q:'1',amount:'-10'},{date:'2025-02-01',q:'-1',amount:'12'}]}]]);
+ await createCache('offline').write({data,base:null,sources:[...sources],pending:true});
+ const {window,document}=parseHTML('<html><body><div id="view"></div></body></html>');
+ globalThis.window=window;globalThis.document=document;
+ const {InvestmentsUI}=await import('../../investments/ui.js');
+ await InvestmentsUI.open(document.querySelector('#view'));
+ const root=document.querySelector('#view');
+ assert.match(root.textContent,/2\.00 EUR/);
+ assert.ok(root.querySelector('[data-invest-discard]'));
+ assert.match(root.textContent,/Microsoft/);
+ root.querySelector('[data-invest-tab="imports"]').click();
+ assert.match(root.textContent,/2025/);
+ assert.ok(root.querySelector('[data-invest-save]'));
+ delete globalThis.window;delete globalThis.document;
+});
