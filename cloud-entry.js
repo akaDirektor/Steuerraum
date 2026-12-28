@@ -66,12 +66,12 @@ function cloudDeadline(operation,message,onTimeout=()=>{}){
   return Promise.race([Promise.resolve().then(operation),timeout]).finally(()=>clearTimeout(timer));
 }
 // Include response-body reads in the deadline: headers alone do not finish a download.
-async function cloudJsonResponse(url,options={}){
+async function cloudJsonResponse(url,options={},responseType='json'){
   const controller=new AbortController();
   return cloudDeadline(async()=>{
     const response=await fetch(url,{...options,signal:controller.signal});
-    const body=response.ok&&response.status!==204?await response.json():null;
-    return {ok:response.ok,status:response.status,json:async()=>body};
+    const body=response.ok&&response.status!==204?await response[responseType]():null;
+    return responseType==='arrayBuffer'?{ok:response.ok,status:response.status,arrayBuffer:async()=>body}:{ok:response.ok,status:response.status,json:async()=>body};
   },'OneDrive не відповів протягом 30 секунд. Перевірте з’єднання й натисніть «Оновити».',()=>controller.abort());
 }
 async function token(){
@@ -100,7 +100,7 @@ async function token(){
   tokenRequest=request;
   return request.promise;
 }
-async function graph(path,options={}){const accessToken=await token();const response=await cloudJsonResponse('https://graph.microsoft.com/v1.0'+path,{...options,headers:{Authorization:'Bearer '+accessToken,...options.headers},cache:'no-store'});if(!response.ok){if(response.status===401){authReady=false;needsReauth=true;controls();}const text=response.status===401?'Microsoft просить повторний вхід. Зміни збережені автоматично.':response.status===412?'Версія OneDrive оновилась; звіряємо зміни повторно.':response.status===404?'Файл або папку не знайдено в OneDrive.':response.status===403?'Microsoft не дозволив доступ до OneDrive.':'Помилка OneDrive ('+response.status+').';const error=Error(text);error.status=response.status;throw error;}return response;}
+async function graph(path,options={}){const {responseType='json',...requestOptions}=options;if(!['json','arrayBuffer'].includes(responseType))throw Error('Unsupported response type');const accessToken=await token();const response=await cloudJsonResponse('https://graph.microsoft.com/v1.0'+path,{...requestOptions,headers:{Authorization:'Bearer '+accessToken,...requestOptions.headers},cache:'no-store'},responseType);if(!response.ok){if(response.status===401){authReady=false;needsReauth=true;controls();}const text=response.status===401?'Microsoft просить повторний вхід. Зміни збережені автоматично.':response.status===412?'Версія OneDrive оновилась; звіряємо зміни повторно.':response.status===404?'Файл або папку не знайдено в OneDrive.':response.status===403?'Microsoft не дозволив доступ до OneDrive.':'Помилка OneDrive ('+response.status+').';const error=Error(text);error.status=response.status;throw error;}return response;}
 
 function accountKey(){return 'steuerraum-cloud-'+cloudAccount.homeAccountId;}
 function pathParts(path){const parts=path.trim().replace(/^\/+|\/+$/g,'').split('/');if(!parts.length||parts.some(p=>!p||p==='.'||p==='..'||/[\u0000-\u001f]/.test(p)))throw Error('Вкажіть шлях усередині OneDrive через /, без повного URL.');return parts;}
