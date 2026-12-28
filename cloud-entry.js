@@ -8,9 +8,19 @@ let cloudFile=null,cloudAccount=null,etag=null,baseline=null,busy=false,dirty=fa
 let initializing=true,authReady=false,needsReauth=false,syncError=false,activity='',lastCloudEvent=null;
 let recoveryPending=false,pendingResolution=null,recoveryFolder=null,lastRecovery='',resyncRequested=false,retryCount=0;
 let localStorageIssue=false;
+let connectionSearchBusy=false,connectionChoices=[],connectionChoiceAccount=null,lastConnectionResume=0;
 const el=id=>document.getElementById(id);
+function registryAvailability(){
+ const hasLocal=['records','incomeRecords','insuranceRecords','taxPaymentRecords','trips'].some(key=>data[key]?.length);
+ if(baseline!==null||hasLocal)return;
+ el('stats')?.querySelectorAll?.('b').forEach(node=>{node.textContent='—';});
+ el('stats')?.querySelectorAll?.('small').forEach(node=>{node.textContent='Реєстр ще не завантажено';});
+ el('view')?.querySelectorAll?.('.summary .amount').forEach(node=>{node.textContent='—';});
+}
+window.refreshSteuerraumRegistryDisplay=registryAvailability;
 function status(text,error=false){syncError=error;el('cloudStatus').textContent=text;el('cloudStatus').className=error?'cloudError':'';controls();}
 function controls(){
+registryAvailability();
 window.steuerraumInvoiceAttachmentsReady=!!cloudAccount&&!!configuredPath&&authReady&&!needsReauth;
 el('syncReview').hidden=!conflict;
 const alert=el('cloudAlert');alert.hidden=!syncError;alert.textContent=syncError?el('cloudStatus').textContent:'';
@@ -28,19 +38,20 @@ else if(localStorageIssue){text='Локальне сховище браузер�
 else if(syncError){text=dirty?'Не збережено в OneDrive':'Помилка підключення OneDrive';}
 else if(dirty){text=cloudFile&&authReady?'Очікує збереження в OneDrive':'Зміни лише у цьому браузері';}
 else if(cloudFile&&authReady&&baseline!==null){text='✓ Синхронізовано з OneDrive';tone='isConnected';}
-else if(authReady){text='Вхід виконано — реєстр не завантажено';}
+else if(authReady){text=configuredPath?'Вхід виконано — реєстр не завантажено':'Потрібно відновити зв’язок із реєстром';}
 else{text='Лише локальна копія · OneDrive не підключено';}
 storage.textContent=text;storage.className='syncBadge '+tone;
 indicator.textContent=text;indicator.className='cloudSync '+tone;
 time.textContent=lastCloudEvent?(lastCloudEvent.kind==='save'?'Останнє збереження в OneDrive: ':'Останнє завантаження з OneDrive: ')+lastCloudEvent.at.toLocaleString('uk-UA'):'У цій сесії обмін із OneDrive ще не підтверджено.';
-el('cloudLoad').disabled=initializing||busy||!cloudAccount||!configuredPath||needsReauth;
+el('cloudLoad').disabled=initializing||busy||connectionSearchBusy||!cloudAccount||needsReauth;
+el('cloudLoad').textContent=authReady&&!configuredPath?'Знайти мій реєстр':'↻ Оновити';
 el('cloudSave').disabled=initializing||busy||!cloudFile||conflict||needsReauth;
 el('cloudLogin').hidden=!!cloudAccount&&!needsReauth;
 el('cloudLogin').disabled=initializing||busy;
 el('cloudLogin').textContent=needsReauth?'Повторно увійти через Microsoft':'Увійти через Microsoft';
 el('cloudLogout').hidden=!cloudAccount;
 el('cloudLogout').disabled=initializing||busy;
-el('cloudSettings').disabled=initializing||busy||!cloudAccount||needsReauth;
+el('cloudSettings').disabled=initializing||busy||connectionSearchBusy||!cloudAccount||needsReauth;
 }
 const cloudTimeoutMs=30000;
 let tokenRequest=null;
@@ -203,10 +214,77 @@ try{const saved=await(await graph('/me/drive/items/'+encodeURIComponent(cloudFil
 finally{busy=false;activity='';controls();if(resyncRequested&&!conflict&&!localStorageIssue){resyncRequested=false;queueSave(300);}else if(((dirty&&!syncError)||retry)&&!conflict&&!needsReauth)queueSave(Math.min(30000,5000*2**retryCount++));}}
 async function loadCloud(){return syncCloud();}
 async function saveCloud(){return syncCloud();}
+// Folder preferences may be evicted independently of the Microsoft session.
+// Rediscover metadata in the signed-in drive; never create a new ledger or
+// choose between multiple existing registers without the owner's selection.
+async function findRegisterFolders(){
+ const account=cloudAccount;
+ const drive=await(await graph('/me/drive?$select=id')).json();
+ const root=await(await graph('/me/drive/root?$select=id')).json();
+ if(!drive.id||!root.id)throw Error('Не вдалося визначити ваш OneDrive.');
+ const items=await listCloudChildren("/me/drive/root/search(q='register-2025.json')?$select=id,name,file,remoteItem,parentReference&$top=200");
+ const paths=new Map([[root.id,[]]]),folders=new Map();
+ async function folderParts(id,seen=new Set()){
+  if(paths.has(id))return paths.get(id);
+  if(!id||seen.has(id)||seen.size>=64)throw Error('Не вдалося визначити папку знайденого реєстру.');
+  seen.add(id);
+  const folder=await(await graph('/me/drive/items/'+encodeURIComponent(id)+'?$select=id,name,folder,parentReference')).json();
+  if(!folder.folder||!folder.name||folder.parentReference?.driveId!==drive.id)throw Error('Папка реєстру не належить поточному OneDrive.');
+  const parts=[...await folderParts(folder.parentReference.id,seen),folder.name];
+  paths.set(id,parts);return parts;
+ }
+ for(const candidate of items){
+  if(candidate.name!=='register-2025.json'||!candidate.file||candidate.remoteItem||candidate.parentReference?.driveId!==drive.id)continue;
+  const item=await(await graph('/me/drive/items/'+encodeURIComponent(candidate.id)+'?$select=id,name,file,parentReference')).json();
+  if(item.name!=='register-2025.json'||!item.file||item.parentReference?.driveId!==drive.id)continue;
+  const parts=await folderParts(item.parentReference.id);
+  if(!parts.length)continue;
+  const path=parts.join('/');pathParts(path);folders.set(path,{path,itemId:item.id});
+ }
+ if(account!==cloudAccount)throw Error('Акаунт змінився під час пошуку. Повторіть пошук.');
+ return [...folders.values()].sort((a,b)=>a.path.localeCompare(b.path));
+}
+async function useRecoveredFolder(choice,account){
+ if(account!==cloudAccount||configuredPath)throw Error('Підключення змінилося. Повторіть пошук реєстру.');
+ configuredPath=choice.path;
+ // A preference failure must not prevent a read using the recovered session path.
+ try{localStorage.setItem(accountKey(),configuredPath);}catch{}
+ cloudFile=null;etag=null;baseline=null;recoveryFolder=null;lastRecovery='';
+ recoverJournal();await syncCloud();
+}
+async function restoreCloudConnection(){
+ if(!cloudAccount||needsReauth)return;
+ if(configuredPath)return syncCloud();
+ if(connectionSearchBusy)return;
+ const account=cloudAccount;connectionSearchBusy=true;activity='load';
+ status('Шукаємо ваш наявний реєстр у OneDrive…');
+ try{
+  const choices=await findRegisterFolders();
+  if(account!==cloudAccount||configuredPath)return;
+  connectionSearchBusy=false;activity='';
+  if(choices.length===1){await useRecoveredFolder(choices[0],account);return;}
+  if(!choices.length){status('Не знайшли наявний реєстр у цьому OneDrive. Перевірте акаунт або вкажіть папку через «Ще». Новий реєстр не створено.',true);return;}
+  connectionChoices=choices;connectionChoiceAccount=account;
+  el('cloudFolderChoices').innerHTML=choices.map((choice,i)=>'<option value="'+i+'">'+escapeHtml(choice.path)+'</option>').join('');
+  el('cloudFolderPicker').showModal();
+  status('Знайдено кілька реєстрів. Оберіть вашу робочу папку.');
+ }catch(error){status('Не вдалося відновити зв’язок із реєстром: '+error.message,true);}
+ finally{connectionSearchBusy=false;activity='';controls();}
+}
+el('cloudFolderCancel').onclick=()=>el('cloudFolderPicker').close();
+el('cloudFolderApply').onclick=async()=>{
+ const choice=connectionChoices[Number(el('cloudFolderChoices').value)];
+ if(!choice)return;
+ try{await useRecoveredFolder(choice,connectionChoiceAccount);el('cloudFolderPicker').close();}
+ catch(error){status(error.message,true);}
+};
 function queueSave(delay=900){clearTimeout(saveTimer);saveTimer=setTimeout(syncCloud,delay);}
 const originalPersist=persist;
 persist=function(next){try{releaseCleanJournal();}catch{}const result=originalPersist(next);if(result){dirty=true;try{remember();}catch(error){status('Зміни залишаються у браузері. Не вдалося оновити журнал відновлення: '+error.message,true);}controls();if(cloudAccount&&configuredPath&&!conflict)queueSave();else if(!cloudAccount)status('Зміни збережені у браузері. Увійдіть у Microsoft для синхронізації.');}return result;};
-window.addEventListener('online',()=>{retryCount=0;if(cloudAccount&&configuredPath&&!conflict)queueSave(100);});
+window.addEventListener('online',()=>{retryCount=0;if(cloudAccount&&!configuredPath)void restoreCloudConnection();else if(cloudAccount&&configuredPath&&!conflict)queueSave(100);});
+function resumeCloudConnection(){if(initializing||!cloudAccount||needsReauth||conflict||Date.now()-lastConnectionResume<30000)return;lastConnectionResume=Date.now();void restoreCloudConnection();}
+window.addEventListener('focus',resumeCloudConnection);
+window.addEventListener('pageshow',resumeCloudConnection);
 window.addEventListener('beforeunload',e=>{if(dirty&&cloudAccount){try{remember();}catch{}e.preventDefault();e.returnValue='';}});
 el('syncReview').onclick=showResolution;
 el('syncLater').onclick=()=>el('syncConflict').close();
@@ -214,10 +292,10 @@ el('syncResolve').onclick=async()=>{const p=pendingResolution;if(!p)return;if(st
 releaseCleanJournal();if(!originalPersist(next,{fromCloud:true}))throw localStorageFailure();baseline=JSON.stringify(p.remote);cloudFile=p.item.id;etag=p.item.eTag;dirty=stable(data)!==stable(p.remote);remember();conflict=false;pendingResolution=null;el('syncConflict').close();render();await syncCloud();}catch(error){el('syncResolutionError').textContent=error.message;}};
 el('cloudLogin').onclick=async()=>{try{await client.loginRedirect({scopes,prompt:'select_account'});}catch(e){status(e.message,true);}};
 el('cloudSettings').onclick=async()=>{if(!cloudAccount)return;try{if(dirty){await syncCloud();if(dirty)return;}const path=prompt('Папка реєстру в OneDrive (шлях через /).',configuredPath);if(path===null)return;pathParts(path);if(typeof setInboxAuditState==='function')setInboxAuditState({status:'unknown',items:[],checkedAt:null});configuredPath=path.trim().replace(/^\/+|\/+$/g,'');localStorage.setItem(accountKey(),configuredPath);cloudFile=null;etag=null;baseline=null;recoveryFolder=null;lastRecovery='';conflict=false;recoverJournal();await syncCloud();}catch(error){status(error.message,true);}};
-el('cloudLoad').onclick=()=>loadCloud();
+el('cloudLoad').onclick=()=>restoreCloudConnection();
 el('cloudSave').onclick=()=>saveCloud();
 el('cloudLogout').onclick=async()=>{if(dirty){await syncCloud();if(dirty){status('Спершу завершимо автоматичну синхронізацію перед виходом.',true);return;}}clearTimeout(saveTimer);if(typeof setInboxAuditState==='function')setInboxAuditState({status:'unknown',items:[],checkedAt:null});cloudFile=null;etag=null;baseline=null;cloudAccount=null;authReady=false;lastCloudEvent=null;controls();await client.logoutRedirect({postLogoutRedirectUri:location.origin+location.pathname});};
-async function init(){controls();try{await client.initialize();const result=await client.handleRedirectPromise();cloudAccount=result?.account||client.getActiveAccount()||client.getAllAccounts()[0]||null;initializing=false;if(cloudAccount){client.setActiveAccount(cloudAccount);configuredPath=localStorage.getItem(accountKey())||'';controls();await token();if(configuredPath){recoverJournal();await syncCloud();}else status('Вхід Microsoft підтверджено. Вкажіть папку реєстру через меню «Ще».');}else status('Увійдіть у Microsoft для синхронізації. Локальні дані залишаються збереженими.');}catch(error){if(['QuotaExceededError','NS_ERROR_DOM_QUOTA_REACHED','SecurityError'].includes(error.name))error=localStorageFailure();status(error.localStorageFailure?error.message:'Не вдалося завершити підключення: '+(error.errorMessage||error.message),true);}finally{initializing=false;controls();}}
+async function init(){controls();try{await client.initialize();const result=await client.handleRedirectPromise();cloudAccount=result?.account||client.getActiveAccount()||client.getAllAccounts()[0]||null;initializing=false;if(cloudAccount){client.setActiveAccount(cloudAccount);configuredPath=localStorage.getItem(accountKey())||'';controls();await token();if(configuredPath)recoverJournal();await restoreCloudConnection();}else status('Увійдіть у Microsoft для синхронізації. Локальні дані залишаються збереженими.');}catch(error){if(['QuotaExceededError','NS_ERROR_DOM_QUOTA_REACHED','SecurityError'].includes(error.name))error=localStorageFailure();status(error.localStorageFailure?error.message:'Не вдалося завершити підключення: '+(error.errorMessage||error.message),true);}finally{initializing=false;controls();}}
 async function listCloudChildren(path){
   const items=[];
   while(path){

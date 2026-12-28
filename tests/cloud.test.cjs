@@ -51,6 +51,57 @@ function server(remote){
 function pending(ctx,local,base=null){ctx.localStorage.setItem('steuerraum-v1',JSON.stringify(local));ctx.local=clone(local);ctx.base=base===null?null:clone(base);vm.runInContext("data=local;baseline=base?JSON.stringify(base):null;dirty=true;cloudFile='file';etag='v1';",ctx);}
 const flush=()=>new Promise(setImmediate);
 
+function discoveryServer(remote,paths=['workspace']){
+ const s=server(remote),fallback=s.fetch;s.discovery=[];
+ s.fetch=async(url,options={})=>{
+  const json=value=>({ok:true,status:200,json:async()=>clone(value)});
+  const candidate=(path,i)=>({id:'candidate-'+i,name:'register-2025.json',file:{},parentReference:{id:'folder-'+i,driveId:'own-drive'}});
+  if(url.endsWith('/me/drive?$select=id'))return json({id:'own-drive'});
+  if(url.endsWith('/me/drive/root?$select=id'))return json({id:'root'});
+  if(url.includes("/search(q='register-2025.json')")){s.discovery.push(url);return json({value:[...paths.map(candidate),{id:'foreign',name:'register-2025.json',file:{},remoteItem:{id:'remote'},parentReference:{driveId:'other-drive'}}]});}
+  const item=url.match(/\/items\/(candidate|folder)-(\d+)\?/);
+  if(item){const i=Number(item[2]);return json(item[1]==='candidate'?candidate(paths[i],i):{id:'folder-'+i,name:paths[i],folder:{},parentReference:{id:'root',driveId:'own-drive'}});}
+  return fallback(url,options);
+ };return s;
+}
+test('missing browser folder preference is recovered from the signed-in drive and existing register is loaded without a write',async()=>{
+ const s=discoveryServer(reg([row('existing-cloud-record')])),{ctx,storage,node}=setup(s.fetch);
+ await ctx.init();
+ assert.equal(s.discovery.length,1);assert.equal(storage.get('steuerraum-cloud-test'),'workspace');
+ assert.equal(ctx.data.records[0].id,'existing-cloud-record');assert.equal(s.writes.length,0);
+ assert.match(node('storage').textContent,/Синхронізовано/);
+});
+test('ambiguous discovery waits for a folder selection and never picks the first register silently',async()=>{
+ const s=discoveryServer(reg([row('cloud')]),['working','backup']),{ctx,node,storage}=setup(s.fetch);
+ await ctx.init();assert.equal(node('cloudFolderPicker').open,true);assert.equal(storage.has('steuerraum-cloud-test'),false);
+ assert.equal(vm.runInContext('configuredPath',ctx),'');assert.equal(ctx.data.records.length,0);assert.equal(s.writes.length,0);
+ node('cloudFolderChoices').value='0';await node('cloudFolderApply').onclick();
+ assert.equal(storage.get('steuerraum-cloud-test'),'backup');assert.equal(ctx.data.records[0].id,'cloud');assert.equal(s.writes.length,0);
+});
+test('no search result leaves recovery available without creating an empty cloud register',async()=>{
+ const s=discoveryServer(reg([]),[]),{ctx,node}=setup(s.fetch);await ctx.init();
+ assert.equal(node('cloudLoad').disabled,false);assert.equal(node('cloudLoad').textContent,'Знайти мій реєстр');
+ assert.match(node('cloudAlert').textContent,/Новий реєстр не створено/);assert.equal(s.writes.length,0);
+ assert.equal(s.calls.filter(c=>c.options.method==='PUT').length,0);
+});
+test('recovered folder restores its pending journal and retains edits through the existing guarded merge',async()=>{
+ const base=reg([row('owner',1000)]),s=discoveryServer(base),{ctx,storage}=setup(s.fetch);
+ storage.set('steuerraum-cloud-test-journal-workspace',JSON.stringify({version:2,path:'workspace',pending:true,base,local:reg([row('owner',1700)])}));
+ await ctx.init();assert.equal(s.remote.records[0].amount,1700);assert.equal(s.writes.length,1);
+ assert.equal(s.calls.find(c=>c.options.method==='PUT'&&c.url.endsWith('/items/file/content')).options.headers['If-Match'],'v1');
+});
+test('returning to an idle tab refreshes once and keeps a lost preference recoverable',async()=>{
+ const s=discoveryServer(reg([row('cloud')])),{ctx,events}=setup(s.fetch);
+ vm.runInContext("configuredPath='';authReady=true;",ctx);events.focus();await flush();await flush();
+ assert.equal(ctx.data.records[0].id,'cloud');assert.equal(s.discovery.length,1);events.pageshow();await flush();assert.equal(s.discovery.length,1);
+});
+test('an unloaded empty ledger shows placeholders while existing local financial entries remain visible',()=>{
+ const {ctx,node}=setup(),amount={textContent:'0.00 EUR'},detail={textContent:'0 records'};
+ node('stats').querySelectorAll=selector=>selector==='b'?[amount]:[detail];
+ ctx.registryAvailability();assert.equal(amount.textContent,'—');assert.match(detail.textContent,/не завантажено/);
+ ctx.data=reg([row('local')]);amount.textContent='10.00 EUR';ctx.registryAvailability();assert.equal(amount.textContent,'10.00 EUR');
+});
+
 function bankPreviewFixture(){
  const sourceKey='a'.repeat(64),entry={id:'bank-review-example',year:'2024',uploadedAt:'2024-12-01T10:00:00Z',
   status:'needs_review',reviewStage:'allocation',reviewRequired:true,importScope:'income',importType:'business',
@@ -648,3 +699,4 @@ test('different documented ticket numbers allow genuine repeated fares while unc
  assert.equal(before.records.length,1);assert.equal(before.records[0].invoiceNumber,'001');
  assert.throws(()=>ctx.authorizedInvoiceRecord({...second,createInvoice:{...second.createInvoice,invoiceDate:'2026-02-31'}}));
 });
+
