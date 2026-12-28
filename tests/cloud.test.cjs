@@ -53,15 +53,16 @@ const flush=()=>new Promise(setImmediate);
 
 test('shared Graph adapter reads exact file bytes while metadata and write responses remain JSON',async()=>{
  const bytes=Uint8Array.from([0,255,1,128]),calls=[];
- const {ctx}=setup(async(url,options)=>{calls.push(options);return {ok:true,status:200,json:async()=>({eTag:'next'}),arrayBuffer:async()=>bytes.buffer};});
+ const {ctx}=setup(async(url,options)=>{calls.push(options);return {ok:true,status:200,json:async()=>({eTag:'next','@microsoft.graph.downloadUrl':'https://download.example/source'}),arrayBuffer:async()=>bytes.buffer};});
  const result=await ctx.graph('/me/drive/items/source/content',{responseType:'arrayBuffer'});
  assert.deepEqual(new Uint8Array(await result.arrayBuffer()),bytes);assert.equal(calls[0].responseType,undefined);
+ assert.equal(calls[1].headers,undefined);assert.equal(calls[1].credentials,'omit');assert.equal(calls[1].referrerPolicy,'no-referrer');
  const saved=await ctx.graph('/me/drive/items/manifest/content',{method:'PUT',body:'{}'});
  assert.equal((await saved.json()).eTag,'next');
 });
 test('a stalled binary response body remains bounded and aborts without exposing a partial file',async()=>{
  let signal,release;
- const {ctx,timers}=setup(async(url,options)=>{signal=options.signal;return {ok:true,status:200,arrayBuffer:()=>new Promise(resolve=>{release=resolve;})};});
+ const {ctx,timers}=setup(async(url,options)=>{if(url.startsWith('https://graph.microsoft.com/'))return {ok:true,status:200,json:async()=>({'@microsoft.graph.downloadUrl':'https://download.example/source'})};signal=options.signal;return {ok:true,status:200,arrayBuffer:()=>new Promise(resolve=>{release=resolve;})};});
  const request=ctx.graph('/me/drive/items/source/content',{responseType:'arrayBuffer'});
  await flush();const rejected=assert.rejects(request,/30 секунд/);expireCloudRequest(timers);await rejected;
  assert.equal(signal.aborted,true);release(Uint8Array.from([1,2]).buffer);await flush();assert.equal(ctx.data.records.length,0);
@@ -76,14 +77,17 @@ test('Investments loads manifest, snapshot and original CSV through the real sha
  const manifestBytes=new TextEncoder().encode(JSON.stringify(manifest)),contents={manifest:manifestBytes,snapshot:payload,original:source};let binaryReads=0;
  const {ctx}=setup(async(url,options)=>{
   assert.equal(options.responseType,undefined);
-  const path=url.replace('https://graph.microsoft.com/v1.0','');
+  const direct=url.startsWith('https://download.example/');
+  if(direct){assert.equal(options.headers,undefined);assert.equal(options.credentials,'omit');assert.equal(options.referrerPolicy,'no-referrer');}
+  const path=direct?'/me/drive/items/'+url.split('/').at(-1)+'/content':url.replace('https://graph.microsoft.com/v1.0','');
   const json=value=>({ok:true,status:200,json:async()=>value});
   if(path==='/me/drive/root:/workspace/Investments')return json({id:'root',folder:{}});
   if(path==='/me/drive/items/root:/manifest.json')return json({id:'manifest',eTag:'v1',size:manifestBytes.length});
   const found=path.match(/^\/me\/drive\/items\/(manifest|snapshot|original)(\/content)?$/);
   if(!found)throw Error('Unexpected shared-transport request: '+path);
   const bytes=contents[found[1]];
-  if(!found[2])return json({id:found[1],size:bytes.length});
+  if(!found[2])return json({id:found[1],size:bytes.length,'@microsoft.graph.downloadUrl':'https://download.example/'+found[1]});
+  assert.equal(direct,true,'file bytes must not use a redirecting Graph content request');
   return {ok:true,status:200,json:async()=>{throw Error('File content must be read as bytes');},arrayBuffer:async()=>{binaryReads++;return bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength);}};
  });
  vm.runInContext("configuredPath='workspace/ledger';",ctx);
