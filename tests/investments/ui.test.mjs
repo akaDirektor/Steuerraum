@@ -24,7 +24,7 @@ test('all visible annual amounts open their exact detail and original records th
   if(path==='/me/drive/items/snapshot/content')return {arrayBuffer:async()=>payload.buffer};
   if(path==='/me/drive/items/original')return {json:async()=>({id:'original',size:source.length,file:{},name:original.name,webUrl:'https://example.org/synthetic-original'})};
   if(path==='/me/drive/items/original/content')return {arrayBuffer:async()=>source.buffer};
-  if(path==='/me/drive/items/root:/calculation-inputs.json'){const e=Error('Not found');e.status=404;throw e;}
+  if(path==='/me/drive/items/root:/calculation-inputs.json'||path==='/me/drive/items/root:/dividend-inputs.json'){const e=Error('Not found');e.status=404;throw e;}
   throw Error('Unexpected request: '+path);
  };
  window.getSteuerraumInvestmentsTransport=()=>({context:'synthetic-ui-'+crypto.randomUUID(),rootParts:['Synthetic','Investments'],graph});
