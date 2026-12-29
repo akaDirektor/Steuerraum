@@ -12,7 +12,7 @@ test('An offline pending ledger and its original files survive reopening without
  const {InvestmentsUI}=await import('../../investments/ui.js');
  await InvestmentsUI.open(document.querySelector('#view'));
  const root=document.querySelector('#view');
- assert.match(root.textContent,/2\.00 EUR/);
+ assert.match(root.textContent,/2,00/);
  assert.ok(root.querySelector('[data-invest-discard]'));
  assert.match(root.textContent,/Microsoft/);
  root.querySelector('[data-invest-tab="imports"]').click();

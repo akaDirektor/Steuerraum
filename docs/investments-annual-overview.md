@@ -4,11 +4,21 @@ The overview is a read-only projection of the investment ledger and the selected
 annual report. It neither imports transactions nor modifies business registers,
 closed reports, tax profiles, synchronization state, or accountant report columns.
 
-Two visible tables separate sales from investment income. Stocks, funds, other
-instruments, currency disposals, private debt, and own capital have explicit groups.
-Intermediate rows and tax adjustments stay visible. Form labels are conditional on
-an independently confirmed `form-mapping` assumption for the selected year; no form
-line numbers are introduced.
+The current overview has two compact tables, “Продажі” and “Дивіденди й інші
+доходи”, directly below the year selector and using the available page width.
+Rows contain only a short label and amount, or the short status “Не підтверджено”
+and, for known estimated values, “Оцінка”. Stocks and funds remain separate.
+Empty categories and unchanged zero adjustments are omitted; confirmed absence of
+sales is a single “Продажів не було” row. Incomplete coverage never asserts absence.
+
+A presentation-only adapter selects existing annual rows. The compact cost row
+combines existing price cost, allocated purchase commissions and sale commissions
+once. The income exemption row combines existing distribution and receipt-year
+pauschale exemptions. These display subtotals never feed the tax engine or change
+annual calculation results. Information about rates, FIFO, original files,
+assumptions, coverage and reference capital/debt movements opens in detail.
+Form labels still require an independently confirmed `form-mapping` assumption
+for the selected year; no declaration line numbers are introduced.
 
 Each amount opens the exact signed contributions used by that row. Detail preserves
 native amounts, independent fee currencies, historical rate direction and date,
