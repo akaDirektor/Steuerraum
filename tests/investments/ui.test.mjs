@@ -6,6 +6,7 @@ import {dataset} from './fixture.mjs';
 import {hash} from '../../investments/common.js';
 import {annualReport} from '../../investments/tax.js';
 import {annualOverview} from '../../investments/annual-overview.js';
+import {compactAnnualOverview} from '../../investments/compact-overview.js';
 test('all visible annual amounts open their exact detail and original records through read-only OneDrive access',async()=>{
  const {window,document}=parseHTML('<html><head></head><body><div id="view"></div></body></html>');
  globalThis.window=window;globalThis.document=document;
@@ -28,17 +29,17 @@ test('all visible annual amounts open their exact detail and original records th
  };
  window.getSteuerraumInvestmentsTransport=()=>({context:'synthetic-ui-'+crypto.randomUUID(),rootParts:['Synthetic','Investments'],graph});
  const {InvestmentsUI}=await import('../../investments/ui.js');await InvestmentsUI.open(document.querySelector('#view'));
- const root=document.querySelector('#view'),model=annualOverview(data,annualReport(data,'2025'));
+ const root=document.querySelector('#view'),model=compactAnnualOverview(annualOverview(data,annualReport(data,'2025')));
  assert.equal(root.querySelector('[data-invest-scope] option').getAttribute('value'),'all');
  assert.ok(root.querySelector('[data-invest-export]'));assert.equal(root.querySelectorAll('.investAnnualTable').length,2);
- assert.equal(root.querySelectorAll('.investAnnualTable details').length,0);
- assert.match(root.querySelector('.investAnnualTables').textContent,/Собівартість проданих активів/);
- for(const row of model.rows){root.querySelector('[data-invest-trace="'+row.id+'"]').click();const dialog=document.querySelector('dialog');assert.ok(dialog,row.key);assert.match(dialog.textContent,/Формула/);assert.match(dialog.textContent,/Кроки розрахунку/);assert.match(dialog.textContent,/первинні рядки CSV/i);if(row.value!==null)assert.equal(dialog.querySelector('[data-detail-exact]').dataset.detailExact,row.value,row.key);dialog.querySelector('[data-close]').click();}
- root.querySelector('[data-invest-trace="annual-2025-stock-realized"]').click();
+ assert.equal(root.querySelectorAll('.investAnnualTable details').length,0);const panel=root.querySelector('.investOverview');assert.ok(panel);assert.ok(panel.firstElementChild.querySelector('[data-invest-year]'));assert.ok(panel.firstElementChild.nextElementSibling.querySelector('.investAnnualTables'));assert.equal(root.querySelectorAll('.investAnnualTables p,.investAnnualTables small').length,0);
+ assert.match(root.querySelector('.investAnnualTables').textContent,/Собівартість і комісії/);
+ for(const row of model.rows.filter(r=>!r.empty)){root.querySelector('[data-invest-trace="'+row.id+'"]').click();const dialog=document.querySelector('dialog');assert.ok(dialog,row.key);assert.match(dialog.textContent,/Формула/);assert.match(dialog.textContent,/Кроки розрахунку/);assert.match(dialog.textContent,/первинні рядки CSV/i);if(row.value!==null)assert.equal(dialog.querySelector('[data-detail-exact]').dataset.detailExact,row.value,row.key);dialog.querySelector('[data-close]').click();}
+ root.querySelector('[data-invest-trace="annual-2025-stock-tax-result"]').click();
  const dialog=document.querySelector('dialog');const button=dialog.querySelector('[data-invest-source]');
  await button.onclick();const viewer=dialog.querySelector('[data-invest-source-view]');assert.match(viewer.textContent,/Quantity/);assert.match(viewer.textContent,/Завантажити оригінальний CSV/);assert.equal(viewer.querySelector('a').href,'https://example.org/synthetic-original');assert.ok(calls.every(c=>c.method==='GET'));
- dialog.querySelector('[data-close]').click();
- root.querySelector('[data-invest-year]').onchange({target:{value:'2024'}});assert.match(root.querySelector('.investAnnualTables').textContent,/Немає даних/);assert.ok(!root.querySelector('.investAnnualTables').textContent.includes('2.00 EUR'));root.querySelector('[data-invest-year]').onchange({target:{value:'2025'}});assert.match(root.querySelector('.investAnnualTables').textContent,/2\.00 EUR/);
+ dialog.querySelector('[data-close]').click();root.querySelector('[data-invest-info]').click();assert.match(document.querySelector('dialog').textContent,/Використані звіти IBKR/);document.querySelector('dialog').querySelector('[data-close]').click();
+ root.querySelector('[data-invest-year]').onchange({target:{value:'2024'}});assert.match(root.querySelector('.investAnnualTables').textContent,/Не підтверджено/);assert.ok(!root.querySelector('.investAnnualTables').textContent.includes('2,00'));root.querySelector('[data-invest-year]').onchange({target:{value:'2025'}});assert.match(root.querySelector('.investAnnualTables').textContent,/2,00/);
  for(const key of ['imports','events','lots','income','funds','tax','review','docs']){root.querySelector('[data-invest-tab="'+key+'"]').click();assert.ok(root.querySelector('[data-invest-body]').textContent.length>20,key);}
  assert.match(root.textContent,/Самостійний облік/);assert.ok(root.querySelector('[data-invest-guide]'));
  delete globalThis.window;delete globalThis.document;
