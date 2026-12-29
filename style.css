@@ -114,3 +114,25 @@ button.investAmount,button.investTextLink{color:#21694f;background:transparent;b
 
 /* Compact overview occupies the available page width, directly below year. */
 main:has(.investOverview){max-width:none}.investOverview{width:100%;padding:16px}.investOverview td{max-width:none}.investYearbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 14px}.investYearbar label{display:flex;align-items:center;gap:10px;margin:0}.investYearbar select{width:auto;min-width:100px}.investOverviewTools{margin-top:24px;padding-top:20px;border-top:1px solid #dce5e0}.investEstimate{display:inline;font-size:.8em;color:#895617;margin-left:6px}.investAnnualTable tbody th[scope=row]{line-height:1.4}.investOverview .investNav{margin-bottom:14px}
+
+/* Dividend table follows the supplied prototype. No private records embedded. */
+
+.dividendPanel{color-scheme:light dark;--paper:light-dark(#fff,#18211e);--ink:light-dark(#26362e,#edf4ef);--line:light-dark(#dce5df,#3a4b40);--soft:light-dark(#edf5f0,#263c30);--green:light-dark(#1d7251,#97dab5);--highlight:light-dark(#fff0a8,#65521c);font:14px/1.5 system-ui,sans-serif;background:var(--paper);color:var(--ink);padding:20px;border:1px solid var(--line);border-radius:12px;}
+.dividendPanel h2{margin:0 0 8px;font-size:20px;}.dividendPanel h3{margin:0 0 10px;font-size:16px;}
+.dividendPanel .hint{font-size:12px;margin:0 0 16px;}.dividendPanel .overflow{overflow-x:auto;}
+.dividendPanel table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;}
+.dividendPanel th,.dividendPanel td{text-align:right;padding:10px 8px;border-bottom:1px solid var(--line);vertical-align:middle;}
+.dividendPanel th{font-size:11px;font-weight:550;}.dividendPanel th:first-child,.dividendPanel td:first-child{text-align:left;}
+.dividendPanel .summary{background:var(--soft);font-weight:650;}.dividendPanel .payment td:first-child{padding-left:22px;}
+.dividendPanel button{font:inherit;background:transparent;color:inherit;border:0;padding:4px 0;min-height:32px;text-align:inherit;}
+.dividendPanel .number{color:var(--green);text-decoration:underline;text-underline-offset:3px;white-space:nowrap;}
+.dividendPanel .small{font-size:11px;display:block;font-weight:400;}.dividendPanel .source-name{color:var(--green);font-size:11px;text-align:left;display:block;text-decoration:underline;}
+.dividendPanel [data-div-pane]{margin-top:20px;border:1px solid var(--line);border-radius:8px;padding:16px;overflow-wrap:anywhere;}
+.dividendPanel [data-div-pane] p{margin:8px 0;}.dividendPanel .calculation{font-size:18px;font-weight:650;padding:12px;background:var(--soft);border-radius:6px;}
+.dividendPanel .excerpt{margin-top:12px;}.dividendPanel .excerpt th{font-size:12px;text-align:left;}.dividendPanel .excerpt td{text-align:left;}
+.dividendPanel mark{color:var(--ink);background:var(--highlight);padding:3px 6px;font-weight:700;}
+.dividendPanel .totals{display:flex;flex-wrap:wrap;justify-content:space-between;gap:14px;border-top:2px solid var(--line);margin-top:18px;padding-top:14px;}
+.dividendPanel .totals strong{font-size:22px;display:block;color:var(--green);}.dividendPanel .note{font-size:11px;margin:12px 0 0;}
+.dividendPanel a{color:var(--green);text-underline-offset:3px;}.dividendPanel .report-access{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12px;margin:6px 0 14px;}.dividendPanel [data-div-document]{border-top:2px solid var(--line);margin-top:20px;padding-top:12px;}.dividendPanel .document-scroll{max-height:480px;overflow:auto;border:1px solid var(--line);}.dividendPanel .document-scroll table{font:12px/1.5 ui-monospace,monospace;}.dividendPanel .document-scroll td{text-align:left;white-space:pre;padding:5px 8px;}.dividendPanel .selected-source td{background:var(--highlight);font-weight:700;}.dividendPanel [hidden]{display:none;}@media(max-width:700px){.dividendPanel{padding:12px;}.dividendPanel .main{min-width:800px;}}
+
+main:has(.dividendPanel){max-width:none}.dividendHead{display:flex;justify-content:space-between;align-items:start;gap:14px}.dividendHead h2 select{font:inherit;border:0;background:transparent;color:inherit;width:auto}.dividendPanel .dividendMenu{position:relative;padding:0;border:0;margin:0}.dividendMenu summary{font-size:24px;cursor:pointer;list-style:none}.dividendMenu[open]{background:var(--paper)}.dividendMenu .button,.dividendMenu>button{display:block;font:14px system-ui;margin:4px;padding:8px}.dividendPanel td{max-width:none}.dividendPanel .document-scroll table{width:max-content;min-width:100%}.dividendPanel .selected-source td{background:var(--highlight)}.dividendPanel [data-div-pane]:not([hidden]){margin-top:20px;border:1px solid var(--line);border-radius:8px;padding:16px;overflow-wrap:anywhere}.dividendPanel [data-div-document]:not([hidden]){border-top:2px solid var(--line);margin-top:20px;padding-top:12px}.dividendPanel .payment[hidden]{display:none}
