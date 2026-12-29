@@ -25,7 +25,8 @@ export function createCloudStore({graph,rootParts}){
   }finally{writing=false;}
  }
  async function readOriginal(imported,manifest){const source=manifest?.sources[imported.id];if(!source||source.hash!==imported.sourceHash)throw Error('Не знайдено приватний оригінал');const bytes=await readItem(await metadata('/me/drive/items/'+source.id));if(!bytes||await hash(bytes)!==imported.sourceHash)throw Error('Оригінал пошкоджений');return bytes;}
- return {load,save,readOriginal};
+ async function originalInfo(imported,manifest){const source=manifest?.sources[imported.id];if(!source||source.hash!==imported.sourceHash)throw Error('Не знайдено приватний оригінал');const item=await metadata('/me/drive/items/'+source.id);if(!item?.file||item.folder)throw Error('Оригінальний файл недоступний');return {name:item.name,webUrl:item.webUrl};}
+ return {load,save,readOriginal,originalInfo};
 }
 export function createCache(context){
  const open=()=>new Promise((resolve,reject)=>{if(!globalThis.indexedDB){reject(Error('IndexedDB недоступна: перед виходом експортуйте ZIP'));return;}const r=indexedDB.open('steuerraum-investments',1);r.onupgradeneeded=()=>r.result.createObjectStore('states');r.onerror=()=>reject(r.error);r.onsuccess=()=>resolve(r.result);});
