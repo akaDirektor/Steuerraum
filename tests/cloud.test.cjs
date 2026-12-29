@@ -83,6 +83,7 @@ test('Investments loads manifest, snapshot and original CSV through the real sha
   const json=value=>({ok:true,status:200,json:async()=>value});
   if(path==='/me/drive/root:/workspace/Investments')return json({id:'root',folder:{}});
   if(path==='/me/drive/items/root:/manifest.json')return json({id:'manifest',eTag:'v1',size:manifestBytes.length});
+  if(path==='/me/drive/items/root:/calculation-inputs.json')return {ok:false,status:404,text:async()=>JSON.stringify({error:{message:'Not found'}})};
   const found=path.match(/^\/me\/drive\/items\/(manifest|snapshot|original)(\/content)?$/);
   if(!found)throw Error('Unexpected shared-transport request: '+path);
   const bytes=contents[found[1]];
